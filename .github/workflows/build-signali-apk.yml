@@ -35,29 +35,29 @@ jobs:
       - name: Fix Android resource reference and compileSdk 35
         run: |
           python3 - <<'PY'
-from pathlib import Path
-import re
+          from pathlib import Path
+          import re
 
-res_dir = Path("android/app/src/main/res")
-if res_dir.exists():
-    for xml_file in res_dir.rglob("*.xml"):
-        text = xml_file.read_text(encoding="utf-8")
-        if "?android:color/background_light" in text:
-            xml_file.write_text(
-                text.replace("?android:color/background_light", "@android:color/background_light"),
-                encoding="utf-8",
-            )
-            print(f"Patched {xml_file}")
+          res_dir = Path("android/app/src/main/res")
+          if res_dir.exists():
+              for xml_file in res_dir.rglob("*.xml"):
+                  text = xml_file.read_text(encoding="utf-8")
+                  if "?android:color/background_light" in text:
+                      xml_file.write_text(
+                          text.replace("?android:color/background_light", "@android:color/background_light"),
+                          encoding="utf-8",
+                      )
+                      print(f"Patched {xml_file}")
 
-for gradle_file in [Path("android/app/build.gradle"), Path("android/app/build.gradle.kts")]:
-    if gradle_file.exists():
-        content = gradle_file.read_text(encoding="utf-8")
-        updated = re.sub(r"(compileSdk\s*=?\s*)34\b", r"\g<1>35", content)
-        updated = re.sub(r"(targetSdk\s*=?\s*)34\b", r"\g<1>35", updated)
-        if updated != content:
-            gradle_file.write_text(updated, encoding="utf-8")
-            print(f"Updated SDK version to 35 in {gradle_file}")
-PY
+          for gradle_file in [Path("android/app/build.gradle"), Path("android/app/build.gradle.kts")]:
+              if gradle_file.exists():
+                  content = gradle_file.read_text(encoding="utf-8")
+                  updated = re.sub(r"(compileSdk\s*=?\s*)34\b", r"\g<1>35", content)
+                  updated = re.sub(r"(targetSdk\s*=?\s*)34\b", r"\g<1>35", updated)
+                  if updated != content:
+                      gradle_file.write_text(updated, encoding="utf-8")
+                      print(f"Updated SDK version to 35 in {gradle_file}")
+          PY
 
       - name: Decode release keystore (if provided)
         env:
