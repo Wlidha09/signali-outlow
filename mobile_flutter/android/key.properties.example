@@ -1,0 +1,6 @@
+# Copiez ce fichier vers android/key.properties avant de compiler l'APK signé de production.
+# Ne commitez jamais android/key.properties ni votre fichier .jks dans Git.
+storePassword=CHANGEZ_MOT_DE_PASSE_STORE
+keyPassword=CHANGEZ_MOT_DE_PASSE_CLE
+keyAlias=signali-release
+storeFile=../signali-release.jks

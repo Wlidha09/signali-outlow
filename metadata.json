@@ -1,0 +1,6 @@
+{
+  "name": "Signali — Civic Enforcement & Reward Mobile UI/UX",
+  "description": "Mobile-first GovTech & Fintech smartphone prototype and UX/UI design system for Signali Tunisia: 3-step civic infraction capture, CIN/OTP onboarding, 70% citizen fine reward wallet, and D17/Flouci/RIB withdrawals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

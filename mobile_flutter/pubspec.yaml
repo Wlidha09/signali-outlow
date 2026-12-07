@@ -1,0 +1,27 @@
+name: signali_mobile
+description: Signali — Application citoyenne tunisienne de signalement d'infractions (70% Citoyen / 5% Plateforme / 25% État).
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  camera: ^0.11.0+2
+  geolocator: ^13.0.2
+  google_mlkit_text_recognition: ^0.14.0
+  http: ^1.2.2
+  intl: ^0.19.0
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  permission_handler: ^11.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

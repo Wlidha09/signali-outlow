@@ -1,0 +1,85 @@
+name: Build Signali Android APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'mobile_flutter/**'
+      - '.github/workflows/build-signali-apk.yml'
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Type de compilation APK'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile_flutter
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Set up Flutter 3.24.x
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+          cache: true
+
+      - name: Ensure Android Gradle wrapper is initialized
+        run: flutter create . --platforms=android --org tn.signali --project-name signali_mobile
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Run unit & business rule tests (70% / 5% / 25%)
+        run: flutter test
+
+      - name: Configure release keystore (if GitHub Secrets provided)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/signali-release.jks
+          cat <<EOF > android/key.properties
+          storePassword=$ANDROID_STORE_PASSWORD
+          keyPassword=$ANDROID_KEY_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          storeFile=../signali-release.jks
+          EOF
+
+      - name: Build Android APK
+        env:
+          API_BASE_URL: ${{ vars.SIGNALI_API_BASE_URL || 'https://api.signali.tn' }}
+        run: |
+          if [ "${{ github.event.inputs.build_mode }}" = "debug" ]; then
+            flutter build apk --debug --dart-define=API_BASE_URL="$API_BASE_URL"
+          else
+            flutter build apk --release --dart-define=API_BASE_URL="$API_BASE_URL"
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signali-android-apk
+          path: mobile_flutter/build/app/outputs/flutter-apk/*.apk
+          retention-days: 30
