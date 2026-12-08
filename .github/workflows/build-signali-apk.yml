@@ -59,6 +59,38 @@ jobs:
                       print(f"Updated SDK version to 35 in {gradle_file}")
           PY
 
+      - name: Ensure launcher icon exists (mipmap/ic_launcher)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct, zlib
+
+          res_dir = Path("android/app/src/main/res")
+          has_icon = any(
+              p.name.startswith("ic_launcher.")
+              for p in res_dir.rglob("ic_launcher.*")
+              if "mipmap" in p.parent.name
+          )
+
+          if not has_icon and res_dir.exists():
+              def make_png(w=96, h=96, rgb=(25, 118, 210)):
+                  def chunk(tag, data):
+                      crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                      return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+                  raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+                  ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+                  return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+              png_bytes = make_png()
+              mipmap_dirs = [p for p in res_dir.iterdir() if p.is_dir() and p.name.startswith("mipmap")]
+              if not mipmap_dirs:
+                  mipmap_dirs = [res_dir / "mipmap-mdpi", res_dir / "mipmap-hdpi", res_dir / "mipmap-xhdpi", res_dir / "mipmap-xxhdpi", res_dir / "mipmap-xxxhdpi"]
+              for d in mipmap_dirs:
+                  d.mkdir(parents=True, exist_ok=True)
+                  (d / "ic_launcher.png").write_bytes(png_bytes)
+              print(f"Generated placeholder ic_launcher.png in {[d.name for d in mipmap_dirs]}")
+          PY
+
       - name: Decode release keystore (if provided)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
