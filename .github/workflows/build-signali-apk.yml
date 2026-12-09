@@ -132,3 +132,33 @@ jobs:
           name: signali-android-apk
           path: mobile_flutter/build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
+
+      - name: Decode release keystore (if provided)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            CLEAN_B64=$(printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]')
+            mkdir -p android/app
+            printf '%s' "$CLEAN_B64" | base64 --decode > android/app/signali-release.keystore
+            if [ ! -s android/app/signali-release.keystore ]; then
+              echo "ERROR: Decoded keystore is empty."
+              exit 1
+            fi
+            cat <<EOF > android/key.properties
+          storePassword=$ANDROID_STORE_PASSWORD
+          keyPassword=$ANDROID_KEY_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          storeFile=signali-release.keystore
+          EOF
+            echo "Keystore and key.properties created successfully."
+          else
+            echo "No release keystore secret provided; building debug APK."
+          fi
+
+      - name: Clean up keystore and key.properties
+        if: always()
+        run: rm -f android/app/signali-release.keystore android/key.properties
