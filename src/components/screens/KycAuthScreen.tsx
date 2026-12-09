@@ -1,7 +1,15 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { ConfirmationResult } from 'firebase/auth';
 import { ArrowRight, CheckCircle2, Lock, ShieldCheck, Smartphone } from 'lucide-react';
 import type { CitizenReport, CitizenUser, PayoutChannel, WithdrawalRecord } from '../../types/signali';
 import { ApiError, signaliApi } from '../../utils/apiClient';
+import {
+  clearRecaptchaVerifier,
+  confirmFirebasePhoneOtp,
+  formatInternationalPhone,
+  isFirebaseWebConfigured,
+  sendFirebasePhoneOtp,
+} from '../../utils/firebaseClient';
 import {
   validateOtpCode,
   validatePayoutDestination,
@@ -23,23 +31,54 @@ interface KycAuthScreenProps {
 
 type AuthStep = 'identity' | 'otp' | 'payout';
 
+const COUNTRY_PREFIXES = [
+  { code: '+216', label: 'TN (+216)' },
+  { code: '+33', label: 'FR (+33)' },
+  { code: '+213', label: 'DZ (+213)' },
+  { code: '+212', label: 'MA (+212)' },
+  { code: '+39', label: 'IT (+39)' },
+  { code: '+1', label: 'US/CA (+1)' },
+];
+
 export function KycAuthScreen({
   initialUser,
   onCompleteAuth,
   onBackToHome,
 }: KycAuthScreenProps) {
+  const firebaseWebActive = isFirebaseWebConfigured();
+
   const [step, setStep] = useState<AuthStep>('identity');
   const [fullName, setFullName] = useState(initialUser?.fullName ?? '');
   const [cin, setCin] = useState(initialUser?.cin ?? '');
+  const [countryCode, setCountryCode] = useState('+216');
   const [phone, setPhone] = useState(initialUser?.phone ?? '');
   const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [channel, setChannel] = useState<PayoutChannel>(initialUser?.payoutChannel ?? 'D17');
   const [destination, setDestination] = useState(initialUser?.payoutDestination ?? '');
+
+  const [firebaseConfirmation, setFirebaseConfirmation] = useState<ConfirmationResult | null>(null);
+  const [firebaseIdToken, setFirebaseIdToken] = useState<string | null>(null);
+  const [resendSeconds, setResendSeconds] = useState(0);
   const [sandboxOtpNotice, setSandboxOtpNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const otpRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const recaptchaContainerId = 'signali-recaptcha-container';
+
+  useEffect(() => {
+    if (resendSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendSeconds]);
+
+  useEffect(() => {
+    return () => {
+      clearRecaptchaVerifier();
+    };
+  }, []);
 
   const handleIdentitySubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -48,25 +87,47 @@ export function KycAuthScreen({
       setError(cinCheck.error ?? 'CIN invalide.');
       return;
     }
-    const phoneCheck = validateTunisianPhone(phone);
-    if (!phoneCheck.valid) {
-      setError(phoneCheck.error ?? 'Téléphone invalide.');
+
+    const intlPhone = formatInternationalPhone(phone, countryCode);
+    if (countryCode === '+216') {
+      const phoneCheck = validateTunisianPhone(phone);
+      if (!phoneCheck.valid) {
+        setError(phoneCheck.error ?? 'Téléphone invalide.');
+        return;
+      }
+    } else if (!/^\+[1-9]\d{6,14}$/.test(intlPhone)) {
+      setError('Numéro international invalide (ex. +216 22458910).');
       return;
     }
 
     setLoading(true);
     setError(null);
+    setFirebaseIdToken(null);
+
     try {
-      const res = await signaliApi.requestOtp(cin, phone);
-      setSandboxOtpNotice(
-        res.sandboxOtpPreview
-          ? `Mode hors-production (sans passerelle SMS) : code ${res.sandboxOtpPreview}`
-          : null
-      );
+      if (firebaseWebActive) {
+        const confirmation = await sendFirebasePhoneOtp(intlPhone, recaptchaContainerId);
+        setFirebaseConfirmation(confirmation);
+        setSandboxOtpNotice(`SMS Firebase envoyé au ${intlPhone} (vérification reCAPTCHA validée).`);
+      } else {
+        const res = await signaliApi.requestOtp(cin, phone);
+        setSandboxOtpNotice(
+          res.sandboxOtpPreview
+            ? `Mode hors-production (sans passerelle SMS) : code ${res.sandboxOtpPreview}`
+            : null
+        );
+      }
+      setResendSeconds(60);
       setStep('otp');
       setTimeout(() => otpRefs.current[0]?.focus(), 60);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Erreur lors de l’envoi du SMS OTP.');
+      if (err instanceof ApiError) {
+        setError(err.message);
+      } else if (err instanceof Error) {
+        setError(err.message);
+      } else {
+        setError('Erreur lors de l’envoi du SMS OTP.');
+      }
     } finally {
       setLoading(false);
     }
@@ -105,7 +166,7 @@ export function KycAuthScreen({
     }
   };
 
-  const handleVerifyOtp = (e: React.FormEvent) => {
+  const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     const code = otpDigits.join('');
     const check = validateOtpCode(code);
@@ -113,17 +174,35 @@ export function KycAuthScreen({
       setError(check.error ?? 'Code OTP invalide.');
       return;
     }
+
     setError(null);
+
+    if (firebaseWebActive) {
+      if (!firebaseConfirmation) {
+        setError('Session SMS Firebase expirée. Demandez un nouvel envoi.');
+        return;
+      }
+      setLoading(true);
+      try {
+        const verified = await confirmFirebasePhoneOtp(firebaseConfirmation, code);
+        setFirebaseIdToken(verified.idToken);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Code OTP Firebase invalide.');
+        setLoading(false);
+        return;
+      }
+      setLoading(false);
+    }
+
     if (!destination && channel !== 'RIB') {
-      setDestination(phone);
+      setDestination(phone.replace(/\D/g, '').slice(-8));
     }
     setStep('payout');
   };
 
   const handleFinishPayout = async (e: React.FormEvent) => {
     e.preventDefault();
-    const destToUse = destination.trim();
-    const check = validatePayoutDestination(channel, destToUse);
+    const check = validatePayoutDestination(channel, destination);
     if (!check.valid) {
       setError(check.error ?? 'Destination de retrait invalide.');
       return;
@@ -132,21 +211,34 @@ export function KycAuthScreen({
     setLoading(true);
     setError(null);
     try {
-      const result = await signaliApi.verifyKyc({
-        cin,
-        phone,
-        otp: otpDigits.join(''),
-        payoutChannel: channel,
-        payoutDestination: destToUse,
-        fullName: fullName.trim() || undefined,
-      });
-      onCompleteAuth(result);
+      const response = firebaseWebActive && firebaseIdToken
+        ? await signaliApi.verifyFirebaseKyc({
+            idToken: firebaseIdToken,
+            fullName: fullName.trim() || 'Citoyen Vérifié',
+            cin,
+            payoutChannel: channel,
+            payoutDestination: destination,
+          })
+        : await signaliApi.verifyKyc({
+            fullName: fullName.trim() || 'Citoyen Vérifié',
+            cin,
+            phone,
+            otp: otpDigits.join(''),
+            payoutChannel: channel,
+            payoutDestination: destination,
+          });
+      onCompleteAuth(response);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Vérification KYC refusée.');
+      setError(
+        err instanceof ApiError ? err.message : 'Échec de validation KYC sur le serveur.'
+      );
     } finally {
       setLoading(false);
     }
   };
+
+  const stepIndex = step === 'identity' ? 1 : step === 'otp' ? 2 : 3;
+  const displayInternationalPhone = formatInternationalPhone(phone, countryCode);
 
   return (
     <div className="max-w-[1380px] w-full mx-auto px-4 lg:px-6 py-6 space-y-6">
@@ -156,75 +248,74 @@ export function KycAuthScreen({
             Authentification &amp; Vérification d’Identité (KYC)
           </h1>
           <p className="text-sm text-slate-600">
-            CIN tunisien (8 chiffres), vérification OTP par SMS et moyen de retrait favori
+            Vérifiez votre CIN tunisien, votre numéro mobile (Firebase Phone Auth) et votre canal de versement.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onBackToHome}
-          className="min-h-[44px] px-4 rounded-xl bg-white card-elevated text-xs font-semibold text-[#0F172A] hover:bg-slate-50"
-        >
-          Retour à l’Accueil
-        </button>
+        <div className="flex items-center gap-2.5">
+          <span
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
+              firebaseWebActive
+                ? 'bg-emerald-50 text-[#059669] border-emerald-200'
+                : 'bg-slate-100 text-slate-600 border-slate-200'
+            }`}
+          >
+            {firebaseWebActive
+              ? 'Firebase Phone Auth Web actif'
+              : 'Firebase Web : renseignez VITE_FIREBASE_*'}
+          </span>
+
+          <button
+            type="button"
+            onClick={onBackToHome}
+            className="min-h-[44px] px-4 rounded-xl bg-white card-elevated text-xs font-semibold text-[#0F172A] hover:bg-slate-50"
+          >
+            Retour à l’accueil
+          </button>
+        </div>
       </div>
 
+      {/* Conteneur invisible utilisé par RecaptchaVerifier de Firebase Web */}
+      <div id={recaptchaContainerId} />
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <section className="lg:col-span-7 rounded-3xl bg-white card-elevated p-6 lg:p-7 space-y-6">
-          <div className="grid grid-cols-3 gap-2" role="tablist" aria-label="Étapes KYC">
-            {(
-              [
-                { id: 'identity', label: '1. CIN & Téléphone' },
-                { id: 'otp', label: '2. Code OTP SMS' },
-                { id: 'payout', label: '3. Canal de retrait' },
-              ] as Array<{ id: AuthStep; label: string }>
-            ).map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setStep(s.id);
-                }}
-                className={`min-h-[40px] rounded-xl text-xs font-bold transition-colors ${
-                  step === s.id
-                    ? 'bg-[#0F172A] text-white'
-                    : 'bg-[#F1F5F9] text-slate-600 hover:text-[#0F172A]'
-                }`}
-              >
-                {s.label}
-              </button>
-            ))}
+        <section className="lg:col-span-7 rounded-3xl bg-white card-elevated p-6 lg:p-8 space-y-6">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+            <div className="flex items-center gap-2 text-xs font-mono font-bold text-[#059669]">
+              <span>ÉTAPE 0{stepIndex} / 03</span>
+            </div>
+            <div className="flex gap-1.5" aria-hidden="true">
+              {[1, 2, 3].map((idx) => (
+                <span
+                  key={idx}
+                  className={`h-1.5 w-8 rounded-full transition-colors ${
+                    idx <= stepIndex ? 'bg-[#059669]' : 'bg-slate-200'
+                  }`}
+                />
+              ))}
+            </div>
           </div>
 
           {step === 'identity' && (
             <form onSubmit={handleIdentitySubmit} className="space-y-5">
-              <div>
-                <h2 className="text-lg font-bold text-[#0F172A]">Identité Nationale Tunisienne</h2>
-                <p className="text-xs text-slate-600 mt-1">
-                  Saisissez votre nom, votre numéro de CIN (8 chiffres) et votre mobile tunisien (+216).
-                </p>
-              </div>
-
-              <div>
-                <label htmlFor="fullname-input" className="block text-xs font-bold text-[#0F172A] mb-1.5">
-                  Nom complet (optionnel)
-                </label>
-                <input
-                  id="fullname-input"
-                  type="text"
-                  maxLength={80}
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  placeholder="Ex : Youssef Ben Ali"
-                  className="w-full h-11 px-4 rounded-xl bg-[#F8FAFC] border border-slate-200 text-sm font-semibold text-[#0F172A] focus:outline-none focus:border-[#059669]"
-                />
-              </div>
-
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="sm:col-span-2">
+                  <label htmlFor="fullname-input" className="block text-xs font-bold text-[#0F172A] mb-1.5">
+                    Nom complet (optionnel)
+                  </label>
+                  <input
+                    id="fullname-input"
+                    type="text"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="Ex : Amira Ben Salem"
+                    className="w-full h-12 px-4 rounded-xl bg-[#F8FAFC] border border-slate-200 text-sm font-medium text-[#0F172A] focus:outline-none focus:border-[#059669]"
+                  />
+                </div>
+
                 <div>
                   <label htmlFor="cin-input" className="block text-xs font-bold text-[#0F172A] mb-1.5">
-                    Numéro de CIN (8 chiffres)
+                    Numéro de CIN tunisien (8 chiffres)
                   </label>
                   <input
                     id="cin-input"
@@ -243,20 +334,32 @@ export function KycAuthScreen({
 
                 <div>
                   <label htmlFor="phone-input" className="block text-xs font-bold text-[#0F172A] mb-1.5">
-                    Numéro de téléphone (+216)
+                    Téléphone mobile (format international)
                   </label>
                   <div className="flex items-center h-12 rounded-xl bg-[#F8FAFC] border border-slate-200 overflow-hidden focus-within:border-[#059669]">
-                    <span className="px-3 h-full flex items-center bg-slate-100 border-r border-slate-200 font-mono text-xs font-bold text-slate-700">
-                      +216
-                    </span>
+                    <select
+                      aria-label="Indicatif pays"
+                      value={countryCode}
+                      onChange={(e) => {
+                        setCountryCode(e.target.value);
+                        setError(null);
+                      }}
+                      className="px-2.5 h-full bg-slate-100 border-r border-slate-200 font-mono text-xs font-bold text-slate-700 focus:outline-none"
+                    >
+                      {COUNTRY_PREFIXES.map((item) => (
+                        <option key={item.code} value={item.code}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
                     <input
                       id="phone-input"
                       type="tel"
                       inputMode="numeric"
-                      maxLength={8}
+                      maxLength={15}
                       value={phone}
                       onChange={(e) => {
-                        setPhone(e.target.value.replace(/\D/g, ''));
+                        setPhone(e.target.value.replace(/[^\d+]/g, ''));
                         setError(null);
                       }}
                       placeholder="22458910"
@@ -277,7 +380,13 @@ export function KycAuthScreen({
                 disabled={loading}
                 className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
               >
-                <span>{loading ? 'Envoi du code SMS...' : 'Envoyer le code OTP par SMS'}</span>
+                <span>
+                  {loading
+                    ? 'Envoi du code SMS...'
+                    : firebaseWebActive
+                    ? 'Envoyer le code SMS via Firebase'
+                    : 'Envoyer le code OTP par SMS'}
+                </span>
                 <ArrowRight size={17} aria-hidden="true" />
               </button>
             </form>
@@ -291,7 +400,11 @@ export function KycAuthScreen({
                   <h2 className="text-lg font-bold text-[#0F172A]">Vérification SMS (OTP 6 chiffres)</h2>
                 </div>
                 <p className="text-xs text-slate-600">
-                  Code envoyé au <span className="font-mono font-bold text-[#0F172A]">+216 {phone}</span>.
+                  Code envoyé au{' '}
+                  <span className="font-mono font-bold text-[#0F172A]">
+                    {displayInternationalPhone}
+                  </span>
+                  .
                 </p>
                 {sandboxOtpNotice && (
                   <p className="mt-2 text-xs font-mono font-semibold text-[#059669] bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
@@ -319,16 +432,30 @@ export function KycAuthScreen({
                 ))}
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  void handleIdentitySubmit();
-                }}
-                disabled={loading}
-                className="text-xs font-medium text-slate-600 hover:text-[#0F172A]"
-              >
-                Renvoyer le SMS
-              </button>
+              <div className="flex items-center justify-between max-w-md">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleIdentitySubmit();
+                  }}
+                  disabled={loading || resendSeconds > 0}
+                  className="text-xs font-semibold text-slate-600 hover:text-[#0F172A] disabled:opacity-50"
+                >
+                  {resendSeconds > 0
+                    ? `Renvoyer le SMS dans ${resendSeconds}s`
+                    : 'Renvoyer le SMS'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStep('identity');
+                    setError(null);
+                  }}
+                  className="text-xs font-medium text-slate-500 hover:text-[#0F172A]"
+                >
+                  Modifier le numéro
+                </button>
+              </div>
 
               {error && (
                 <p role="alert" className="text-xs font-semibold text-[#DC2626] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
@@ -338,9 +465,10 @@ export function KycAuthScreen({
 
               <button
                 type="submit"
-                className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
+                disabled={loading}
+                className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
               >
-                <span>Valider le code SMS</span>
+                <span>{loading ? 'Vérification Firebase...' : 'Valider le code SMS'}</span>
                 <ArrowRight size={17} aria-hidden="true" />
               </button>
             </form>
@@ -366,17 +494,23 @@ export function KycAuthScreen({
                       aria-checked={selected}
                       onClick={() => {
                         setChannel(option);
-                        setDestination(option === 'RIB' ? '' : phone);
                         setError(null);
+                        setDestination(
+                          option === 'RIB' ? '' : phone.replace(/\D/g, '').slice(-8)
+                        );
                       }}
-                      className={`min-h-[60px] rounded-xl p-3 flex flex-col items-center justify-center transition-colors ${
+                      className={`min-h-[56px] rounded-xl px-3 py-2.5 border text-left transition-colors ${
                         selected
-                          ? 'bg-[#0F172A] text-white'
-                          : 'bg-[#F1F5F9] text-[#0F172A] hover:bg-slate-200/70'
+                          ? 'bg-[#0F172A] border-[#0F172A] text-white'
+                          : 'bg-[#F8FAFC] border-slate-200 text-[#0F172A] hover:border-slate-300'
                       }`}
                     >
-                      <span className="text-sm font-bold">{option}</span>
-                      <span className={`text-[11px] ${selected ? 'text-[#34D399]' : 'text-slate-500'}`}>
+                      <span className="block text-sm font-bold">{option}</span>
+                      <span
+                        className={`block text-[11px] ${
+                          selected ? 'text-slate-300' : 'text-slate-500'
+                        }`}
+                      >
                         {option === 'D17' ? 'Poste Tunisienne' : option === 'Flouci' ? 'Instantané' : 'Virement RIB'}
                       </span>
                     </button>
@@ -438,37 +572,39 @@ export function KycAuthScreen({
               </h2>
               <p className="text-xs font-mono text-slate-500 tabular-nums">
                 {cin ? `CIN •••• ${cin.slice(-4)}` : 'CIN non vérifiée'}
-                {phone ? ` · +216 ${phone}` : ''}
               </p>
             </div>
           </div>
 
-          <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/70 p-4 space-y-2.5">
+          <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/70 p-4 space-y-2.5 text-xs">
             <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
-                <ShieldCheck size={16} className="text-[#059669]" aria-hidden="true" />
-                <span>Trust Score Citoyen</span>
-              </span>
-              <span className="font-mono text-base font-bold text-[#059669] tabular-nums">
-                {initialUser?.trustScore ?? 0}/100
+              <span className="text-slate-600">Trust Score initial</span>
+              <span className="font-mono font-bold text-[#059669]">
+                {initialUser ? `${initialUser.trustScore} / 100` : '85 / 100 à l’activation'}
               </span>
             </div>
-            <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
-              <div
-                className="h-full bg-[#059669] rounded-full"
-                style={{ width: `${initialUser?.trustScore ?? 0}%` }}
-              />
+            <div className="flex items-center justify-between">
+              <span className="text-slate-600">Authentification SMS</span>
+              <span className="font-semibold text-[#0F172A]">Firebase Phone Auth</span>
             </div>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Un Trust Score élevé accélère l’instruction municipale et sécurise vos versements (70% de chaque amende validée).
+            <div className="flex items-center justify-between">
+              <span className="text-slate-600">Part citoyenne garantie</span>
+              <span className="font-mono font-bold text-[#0F172A]">70% Citoyen · 25% État · 5% Signali</span>
+            </div>
+          </div>
+
+          <div className="flex items-start gap-2.5 text-xs text-slate-600 leading-relaxed">
+            <Lock size={16} className="text-[#059669] shrink-0 mt-0.5" aria-hidden="true" />
+            <p>
+              Votre numéro CIN est protégé et vérifié uniquement pour authentifier vos signalements et sécuriser vos retraits D17, Flouci ou RIB.
             </p>
           </div>
 
-          <div className="flex items-start gap-2 text-xs text-slate-500">
-            <Lock size={14} className="shrink-0 mt-0.5 text-[#059669]" aria-hidden="true" />
-            <span>
-              Données chiffrées et validées côté serveur conformément aux directives de protection des données (INPDP Tunisie).
-            </span>
+          <div className="flex items-start gap-2.5 text-xs text-slate-600 leading-relaxed">
+            <ShieldCheck size={16} className="text-[#0F172A] shrink-0 mt-0.5" aria-hidden="true" />
+            <p>
+              Chaque dossier soumis exige une capture photo en direct sans accès galerie, horodatée et géolocalisée.
+            </p>
           </div>
         </aside>
       </div>

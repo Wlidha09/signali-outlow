@@ -13,6 +13,7 @@ export interface AdminAccount {
 
 export interface StoredCitizen {
   id: string;
+  firebaseUid?: string;
   fullName: string;
   cin: string;
   phone: string;

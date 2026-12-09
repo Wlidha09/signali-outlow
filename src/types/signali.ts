@@ -23,6 +23,8 @@ export type DesktopSpecTab =
   | 'android_apk';
 
 export interface CitizenUser {
+  id?: string;
+  firebaseUid?: string;
   fullName: string;
   cin: string;
   phone: string;

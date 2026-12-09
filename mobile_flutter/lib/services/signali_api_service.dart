@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../models/signali_models.dart';
+import 'firebase_phone_auth_service.dart';
 
 class SignaliApiException implements Exception {
   final String message;
@@ -190,6 +191,29 @@ class SignaliApiService {
           'cin': cin.trim(),
           'phone': SignaliValidators.normalizePhone(phone),
           'otp': otpCode.trim(),
+          'payoutChannel': SignaliValidators.channelLabel(channel),
+          'payoutDestination': destination.replaceAll(RegExp(r'\s+'), ''),
+        }),
+      ),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<Map<String, dynamic>> verifyFirebaseKycProfile({
+    required String firebaseIdToken,
+    required String fullName,
+    required String cin,
+    required PayoutChannel channel,
+    required String destination,
+  }) async {
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/auth/firebase-kyc'),
+        headers: _headers(),
+        body: jsonEncode({
+          'idToken': firebaseIdToken,
+          'fullName': fullName.trim().isEmpty ? 'Citoyen Vérifié' : fullName.trim(),
+          'cin': cin.trim(),
           'payoutChannel': SignaliValidators.channelLabel(channel),
           'payoutDestination': destination.replaceAll(RegExp(r'\s+'), ''),
         }),
@@ -502,6 +526,41 @@ class SignaliStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> completeFirebaseKyc({
+    required String firebaseIdToken,
+    required String fullName,
+    required String cin,
+    required PayoutChannel channel,
+    required String destination,
+  }) async {
+    final data = await api.verifyFirebaseKycProfile(
+      firebaseIdToken: firebaseIdToken,
+      fullName: fullName,
+      cin: cin,
+      channel: channel,
+      destination: destination,
+    );
+    citizenToken = (data['token'] ?? '').toString();
+    if (citizenToken == null || citizenToken!.isEmpty || data['user'] is! Map<String, dynamic>) {
+      throw const SignaliApiException(
+        message: 'Jeton citoyen manquant après liaison Firebase.',
+        statusCode: 500,
+        code: 'MISSING_CITIZEN_TOKEN',
+      );
+    }
+    user = CitizenUser.fromJson(data['user'] as Map<String, dynamic>);
+    balanceTnd = (data['balanceTnd'] as num?)?.toDouble() ?? user!.balanceTnd;
+    reports = ((data['reports'] as List<dynamic>?) ?? <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .map(CitizenReport.fromJson)
+        .toList();
+    withdrawals = ((data['withdrawals'] as List<dynamic>?) ?? <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .map(WithdrawalRecord.fromJson)
+        .toList();
+    notifyListeners();
+  }
+
   Future<CitizenReport> submitNewReport({
     required InfractionCategory category,
     required String subCategory,
@@ -648,16 +707,18 @@ class SignaliStore extends ChangeNotifier {
     authorityReports = <CitizenReport>[];
     withdrawals = <WithdrawalRecord>[];
     stats = outcome.stats;
+    await FirebasePhoneAuthService().signOut();
     notifyListeners();
     return outcome;
   }
 
-  void signOutCitizen() {
+  Future<void> signOutCitizen() async {
     citizenToken = null;
     user = null;
     balanceTnd = 0.0;
     reports = <CitizenReport>[];
     withdrawals = <WithdrawalRecord>[];
+    await FirebasePhoneAuthService().signOut();
     notifyListeners();
   }
 

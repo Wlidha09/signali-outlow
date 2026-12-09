@@ -10,13 +10,27 @@ void main() {
     expect(split.platformShareTnd, 5.0);
   });
 
-  test('Validation CIN (8 chiffres), téléphone tunisien, OTP et GPS', () {
+  test('Validation CIN, téléphone tunisien/international E.164, OTP et GPS', () {
     expect(SignaliValidators.isValidCin('09481234'), isTrue);
     expect(SignaliValidators.isValidCin('1234'), isFalse);
     expect(SignaliValidators.isValidTunisianPhone('22458910'), isTrue);
+    expect(SignaliValidators.formatInternationalPhone('22 45 89 10'), '+21622458910');
+    expect(SignaliValidators.isValidInternationalPhone('+21622458910'), isTrue);
+    expect(SignaliValidators.isValidInternationalPhone('+33612345678'), isTrue);
+    expect(SignaliValidators.isValidInternationalPhone('22458910'), isFalse);
     expect(SignaliValidators.isValidOtp('482910'), isTrue);
     expect(SignaliValidators.isValidGps('36.7992° N, 10.1802° E'), isTrue);
     expect(SignaliValidators.isValidGps('95.0, 10.0'), isFalse);
+    final user = CitizenUser.fromJson({
+      'id': 'USR-1',
+      'firebaseUid': 'fb-uid-123',
+      'cin': '09481234',
+      'phone': '22458910',
+      'payoutChannel': 'D17',
+      'payoutDestination': '22458910',
+      'verified': true,
+    });
+    expect(user.firebaseUid, 'fb-uid-123');
   });
 
   test('Matricule requis uniquement pour Circulation & Stationnement', () {

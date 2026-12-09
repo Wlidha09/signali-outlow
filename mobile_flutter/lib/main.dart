@@ -1,12 +1,19 @@
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'screens/authority_validation_screen.dart';
 import 'screens/home_wallet_screen.dart';
 import 'screens/kyc_auth_screen.dart';
 import 'screens/report_flow_screen.dart';
+import 'services/firebase_phone_auth_service.dart';
 import 'services/signali_api_service.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  try {
+    await Firebase.initializeApp();
+  } catch (e) {
+    debugPrint('Initialisation Firebase ignorée hors configuration native : $e');
+  }
   runApp(const SignaliApp());
 }
 
@@ -41,6 +48,7 @@ class SignaliRootShell extends StatefulWidget {
 
 class _SignaliRootShellState extends State<SignaliRootShell> {
   final SignaliStore _store = SignaliStore();
+  final FirebasePhoneAuthService _phoneAuth = FirebasePhoneAuthService();
   int _index = 0;
 
   @override
@@ -77,6 +85,7 @@ class _SignaliRootShellState extends State<SignaliRootShell> {
       AuthorityValidationScreen(store: _store),
       KycAuthScreen(
         store: _store,
+        phoneAuthService: _phoneAuth,
         onVerified: () => setState(() => _index = 0),
       ),
     ];

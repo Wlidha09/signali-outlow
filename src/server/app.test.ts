@@ -5,6 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createSignaliApp } from './app.ts';
+import {
+  resolveConfiguredFirebaseProjectId,
+  type FirebaseIdTokenVerifier,
+} from './firebaseToken.ts';
 import { SignaliStoreEngine } from './store.ts';
 
 function makeTempStore() {
@@ -16,9 +20,12 @@ function makeTempStore() {
   return { dir, store };
 }
 
-async function startServer(isProduction: boolean) {
+async function startServer(
+  isProduction: boolean,
+  verifyFirebaseIdToken?: FirebaseIdTokenVerifier
+) {
   const { dir, store } = makeTempStore();
-  const app = createSignaliApp({ store, isProduction });
+  const app = createSignaliApp({ store, isProduction, verifyFirebaseIdToken });
   const server = await new Promise<import('node:http').Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -238,3 +245,122 @@ test('Full E2E citizen + authority + multipart validation + resetTestData preser
     await srv.close();
   }
 });
+
+test('Firebase Phone Auth KYC sync links firebaseUid, issues Signali session, and resets cleanly', async () => {
+  // Vérifie la résolution automatique du project_id depuis google-services.json si env absent
+  const configuredProjectId = resolveConfiguredFirebaseProjectId();
+  assert.ok(configuredProjectId.length > 0);
+
+  const mockVerifier: FirebaseIdTokenVerifier = async (token) => {
+    if (token !== 'valid-firebase-id-token') {
+      throw new Error('Jeton Firebase invalide.');
+    }
+    return {
+      uid: 'fb-uid-tn-01',
+      phoneNumber: '+21622458910',
+      projectId: configuredProjectId,
+    };
+  };
+
+  const srv = await startServer(true, mockVerifier);
+  try {
+    // 1. Rejet token Firebase invalide (HTTP 401)
+    const badTokenRes = await fetch(`${srv.baseUrl}/api/auth/firebase-kyc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idToken: 'bad-token',
+        fullName: 'Nadia Ben Ali',
+        cin: '09481234',
+        payoutChannel: 'D17',
+        payoutDestination: '22458910',
+      }),
+    });
+    assert.equal(badTokenRes.status, 401);
+
+    // 2. Rejet CIN invalide (HTTP 400)
+    const badCinRes = await fetch(`${srv.baseUrl}/api/auth/firebase-kyc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idToken: 'valid-firebase-id-token',
+        fullName: 'Nadia Ben Ali',
+        cin: '123',
+        payoutChannel: 'D17',
+        payoutDestination: '22458910',
+      }),
+    });
+    assert.equal(badCinRes.status, 400);
+
+    // 3. Synchronisation réussie -> profil citoyen lié à firebaseUid + session Signali active
+    const okRes = await fetch(`${srv.baseUrl}/api/auth/firebase-kyc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idToken: 'valid-firebase-id-token',
+        fullName: 'Nadia Ben Ali',
+        cin: '09481234',
+        payoutChannel: 'D17',
+        payoutDestination: '22458910',
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = (await okRes.json()) as {
+      token: string;
+      user: { firebaseUid: string; phone: string; cin: string; verified: boolean };
+      balanceTnd: number;
+    };
+    assert.ok(okBody.token);
+    assert.equal(okBody.user.firebaseUid, 'fb-uid-tn-01');
+    assert.equal(okBody.user.phone, '22458910');
+    assert.equal(okBody.user.cin, '09481234');
+    assert.equal(okBody.user.verified, true);
+    assert.equal(okBody.balanceTnd, 0);
+
+    // 4. La session /api/bootstrap reconnaît le citoyen synchronisé
+    const bootRes = await fetch(`${srv.baseUrl}/api/bootstrap`, {
+      headers: { Authorization: `Bearer ${okBody.token}` },
+    });
+    assert.equal(bootRes.status, 200);
+    const bootBody = (await bootRes.json()) as {
+      authenticated: boolean;
+      user: { firebaseUid: string };
+    };
+    assert.equal(bootBody.authenticated, true);
+    assert.equal(bootBody.user.firebaseUid, 'fb-uid-tn-01');
+
+    // 5. Réinitialisation des données de test : supprime le citoyen lié sans casser la structure
+    const claimRes = await fetch(`${srv.baseUrl}/api/admin/bootstrap-claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'agent@signali.tn', password: 'StrongPassword123!' }),
+    });
+    assert.equal(claimRes.status, 201);
+    const claimBody = (await claimRes.json()) as { token: string };
+
+    const resetRes = await fetch(`${srv.baseUrl}/api/admin/reset-test-data`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${claimBody.token}` },
+    });
+    assert.equal(resetRes.status, 200);
+    const resetBody = (await resetRes.json()) as {
+      clearedUsers: number;
+      preservedAdmins: number;
+      stats: { totalUsers: number };
+    };
+    assert.equal(resetBody.clearedUsers, 1);
+    assert.equal(resetBody.preservedAdmins, 1);
+    assert.equal(resetBody.stats.totalUsers, 0);
+
+    // Ancien token ne retourne plus un profil actif
+    const afterBoot = await fetch(`${srv.baseUrl}/api/bootstrap`, {
+      headers: { Authorization: `Bearer ${okBody.token}` },
+    });
+    const afterBootBody = (await afterBoot.json()) as { authenticated: boolean; user: unknown };
+    assert.equal(afterBootBody.authenticated, false);
+    assert.equal(afterBootBody.user, null);
+  } finally {
+    await srv.close();
+  }
+});
+

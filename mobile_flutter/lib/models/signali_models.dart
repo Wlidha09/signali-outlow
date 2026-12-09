@@ -110,6 +110,7 @@ const Map<InfractionCategory, CategorySpec> kSignaliCategories = {
 
 class CitizenUser {
   final String id;
+  final String? firebaseUid;
   final String fullName;
   final String cin;
   final String phone;
@@ -121,6 +122,7 @@ class CitizenUser {
 
   const CitizenUser({
     this.id = '',
+    this.firebaseUid,
     required this.fullName,
     required this.cin,
     required this.phone,
@@ -134,6 +136,7 @@ class CitizenUser {
   factory CitizenUser.fromJson(Map<String, dynamic> json) {
     return CitizenUser(
       id: (json['id'] ?? '').toString(),
+      firebaseUid: json['firebaseUid']?.toString(),
       fullName: (json['fullName'] ?? 'Citoyen Vérifié').toString(),
       cin: (json['cin'] ?? '').toString(),
       phone: (json['phone'] ?? '').toString(),
@@ -147,6 +150,7 @@ class CitizenUser {
 
   CitizenUser copyWith({
     String? id,
+    String? firebaseUid,
     String? fullName,
     String? cin,
     String? phone,
@@ -158,6 +162,7 @@ class CitizenUser {
   }) {
     return CitizenUser(
       id: id ?? this.id,
+      firebaseUid: firebaseUid ?? this.firebaseUid,
       fullName: fullName ?? this.fullName,
       cin: cin ?? this.cin,
       phone: phone ?? this.phone,
@@ -318,6 +323,24 @@ class SignaliValidators {
         .replaceAll(RegExp(r'^\+?216'), '')
         .replaceAll(RegExp(r'[\s-]'), '')
         .trim();
+  }
+
+  static String formatInternationalPhone(String raw, {String defaultCountryCode = '+216'}) {
+    final compact = raw.replaceAll(RegExp(r'[\s()-]'), '').trim();
+    if (compact.isEmpty) return '';
+    if (compact.startsWith('00')) {
+      return '+${compact.substring(2)}';
+    }
+    if (compact.startsWith('+')) {
+      return compact;
+    }
+    final prefix = defaultCountryCode.startsWith('+') ? defaultCountryCode : '+$defaultCountryCode';
+    return '$prefix$compact';
+  }
+
+  static bool isValidInternationalPhone(String phone) {
+    final compact = phone.replaceAll(RegExp(r'[\s()-]'), '').trim();
+    return RegExp(r'^\+[1-9]\d{6,14}$').hasMatch(compact);
   }
 
   static bool isValidCin(String cin) => RegExp(r'^\d{8}$').hasMatch(cin.trim());

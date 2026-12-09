@@ -8,7 +8,6 @@ import {
   rejectReportByAuthority,
   requiresLicensePlate,
   validateGpsCoords,
-  validateGpsCoords,
   validateOtpCode,
   validatePayoutDestination,
   validateReportByAuthority,
@@ -17,13 +16,6 @@ import {
   validateTunisianPlate,
   validateWithdrawalRequest,
 } from './signaliLogic';
-
-test('Validation GPS DMS et décimale', () => {
-  assert.equal(validateGpsCoords('36.7992° N, 10.1802° E').valid, true);
-  assert.equal(validateGpsCoords('36.7992, 10.1802').valid, true);
-  assert.equal(validateGpsCoords('95.0, 10.0').valid, false);
-  assert.equal(validateGpsCoords('GPS indisponible').valid, false);
-});
 
 test('Validation GPS DMS et décimale', () => {
   assert.equal(validateGpsCoords('36.7992° N, 10.1802° E').valid, true);

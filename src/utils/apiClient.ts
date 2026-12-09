@@ -133,6 +133,25 @@ export const signaliApi = {
     });
   },
 
+  verifyFirebaseKyc(params: {
+    idToken: string;
+    cin: string;
+    payoutChannel: PayoutChannel;
+    payoutDestination: string;
+    fullName?: string;
+  }): Promise<{
+    token: string;
+    user: CitizenUser;
+    balanceTnd: number;
+    reports: CitizenReport[];
+    withdrawals: WithdrawalRecord[];
+  }> {
+    return requestJson('/api/auth/firebase-kyc', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
   submitReportMultipart(
     citizenToken: string,
     params: {

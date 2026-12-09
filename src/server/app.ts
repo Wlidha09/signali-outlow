@@ -11,6 +11,10 @@ import {
   verifySecretHash,
   type AuthTokenPayload,
 } from './auth.ts';
+import {
+  verifyFirebasePhoneIdToken,
+  type FirebaseIdTokenVerifier,
+} from './firebaseToken.ts';
 import { defaultStore, type SignaliStoreEngine, type StoredReport } from './store.ts';
 import {
   ALLOWED_CATEGORIES,
@@ -71,9 +75,11 @@ function getAllowedOrigins(): Set<string> {
 export function createSignaliApp(options?: {
   store?: SignaliStoreEngine;
   isProduction?: boolean;
+  verifyFirebaseIdToken?: FirebaseIdTokenVerifier;
 }) {
   const store = options?.store ?? defaultStore;
   const isProduction = options?.isProduction ?? process.env.NODE_ENV === 'production';
+  const verifyFirebaseToken = options?.verifyFirebaseIdToken ?? verifyFirebasePhoneIdToken;
   const app = express();
   const rateLimiter = new RateLimiter();
   const allowedOrigins = getAllowedOrigins();
@@ -339,6 +345,117 @@ export function createSignaliApp(options?: {
     db.tempLogs.push({
       id: crypto.randomUUID(),
       action: 'CITIZEN_KYC_VERIFIED',
+      actorRole: 'citizen',
+      createdAt: new Date().toISOString(),
+    });
+    store.writeDb(db);
+
+    const token = signBearerToken({
+      sub: citizen.id,
+      role: 'citizen',
+      cinLast4: citizen.cin.slice(-4),
+    });
+
+    res.json({
+      token,
+      user: citizen,
+      balanceTnd: citizen.balanceTnd,
+      reports: db.reports.filter((r) => r.citizenId === citizen!.id),
+      withdrawals: db.withdrawals.filter((w) => w.citizenId === citizen!.id),
+    });
+  });
+
+  // 3b. Synchronisation Firebase Phone Authentication -> Session Citoyenne Signali
+  app.post('/api/auth/firebase-kyc', async (req, res) => {
+    const idToken = String(req.body?.idToken ?? '').trim();
+    const cin = String(req.body?.cin ?? '').trim();
+    const payoutChannel = String(req.body?.payoutChannel ?? '').trim() as PayoutChannel;
+    const payoutDestination = String(req.body?.payoutDestination ?? '').replace(/\s+/g, '');
+    const fullName =
+      String(req.body?.fullName ?? 'Citoyen Vérifié').trim().slice(0, 80) || 'Citoyen Vérifié';
+
+    if (!idToken || idToken.length > 8192) {
+      res.status(400).json({
+        error: 'Jeton d’authentification Firebase manquant.',
+        code: 'MISSING_FIREBASE_TOKEN',
+      });
+      return;
+    }
+    if (!isValidCin(cin)) {
+      res.status(400).json({
+        error: 'Le numéro CIN tunisien doit contenir exactement 8 chiffres.',
+        code: 'INVALID_CIN',
+      });
+      return;
+    }
+    if (!['D17', 'Flouci', 'RIB'].includes(payoutChannel)) {
+      res.status(400).json({
+        error: 'Canal de retrait invalide (D17, Flouci ou RIB).',
+        code: 'INVALID_CHANNEL',
+      });
+      return;
+    }
+    if (!isValidPayoutDestination(payoutChannel, payoutDestination)) {
+      res.status(400).json({
+        error:
+          payoutChannel === 'RIB'
+            ? 'Un RIB bancaire tunisien valide comporte 20 chiffres.'
+            : `Numéro ${payoutChannel} à 8 chiffres requis.`,
+        code: 'INVALID_PAYOUT_DEST',
+      });
+      return;
+    }
+
+    let verifiedFirebase;
+    try {
+      verifiedFirebase = await verifyFirebaseToken(idToken);
+    } catch (err) {
+      res.status(401).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Jeton Firebase Phone Auth invalide ou expiré.',
+        code: 'INVALID_FIREBASE_TOKEN',
+      });
+      return;
+    }
+
+    const normalizedPhone = verifiedFirebase.phoneNumber.startsWith('+216')
+      ? normalizePhone(verifiedFirebase.phoneNumber)
+      : verifiedFirebase.phoneNumber;
+
+    const db = store.readDb();
+    let citizen = db.users.find(
+      (u) => u.firebaseUid === verifiedFirebase.uid || u.cin === cin
+    );
+
+    if (!citizen) {
+      citizen = {
+        id: `USR-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+        firebaseUid: verifiedFirebase.uid,
+        fullName,
+        cin,
+        phone: normalizedPhone,
+        trustScore: 85,
+        payoutChannel,
+        payoutDestination,
+        verified: true,
+        balanceTnd: 0,
+        createdAt: new Date().toISOString(),
+      };
+      db.users.push(citizen);
+    } else {
+      citizen.firebaseUid = verifiedFirebase.uid;
+      citizen.phone = normalizedPhone;
+      citizen.fullName = fullName || citizen.fullName;
+      citizen.payoutChannel = payoutChannel;
+      citizen.payoutDestination = payoutDestination;
+      citizen.verified = true;
+    }
+
+    db.tempLogs.push({
+      id: crypto.randomUUID(),
+      action: 'CITIZEN_FIREBASE_KYC_VERIFIED',
       actorRole: 'citizen',
       createdAt: new Date().toISOString(),
     });

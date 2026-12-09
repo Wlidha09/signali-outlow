@@ -15,6 +15,7 @@ import type {
   WithdrawalRecord,
 } from './types/signali';
 import { signaliApi } from './utils/apiClient';
+import { signOutFirebaseWeb } from './utils/firebaseClient';
 
 export default function App() {
   const [section, setSection] = useState<AppSection>('accueil');
@@ -45,7 +46,10 @@ export default function App() {
         setBalanceTnd(0);
         setReports([]);
         setWithdrawals([]);
-        if (token) setCitizenToken(null);
+        if (token) {
+          setCitizenToken(null);
+          void signOutFirebaseWeb();
+        }
       }
     } catch {
       // Garde l'état courant propre si hors-ligne
