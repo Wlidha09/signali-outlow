@@ -5,7 +5,6 @@ import {
   Copy,
   Download,
   Layers,
-  RotateCcw,
   ShieldCheck,
   Terminal,
 } from 'lucide-react';
@@ -21,10 +20,9 @@ import type { AppSection, DesktopSpecTab } from '../../types/signali';
 
 interface UxWorkbenchProps {
   onNavigateSection: (section: AppSection) => void;
-  onResetDemo: () => void;
 }
 
-export function UxWorkbench({ onNavigateSection, onResetDemo }: UxWorkbenchProps) {
+export function UxWorkbench({ onNavigateSection }: UxWorkbenchProps) {
   const [activeTab, setActiveTab] = useState<DesktopSpecTab>('design_system');
   const [codeFlavor, setCodeFlavor] = useState<'home' | 'report' | 'wireframe'>('home');
   const [apkArtifactId, setApkArtifactId] = useState<string>(ANDROID_APK_ARTIFACTS[0].id);
@@ -104,15 +102,6 @@ export function UxWorkbench({ onNavigateSection, onResetDemo }: UxWorkbenchProps
               );
             })}
           </div>
-
-          <button
-            type="button"
-            onClick={onResetDemo}
-            className="min-h-[40px] px-3.5 rounded-xl bg-white card-elevated hover:bg-slate-50 text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <RotateCcw size={14} aria-hidden="true" />
-            <span>Réinitialiser la démo</span>
-          </button>
         </div>
       </div>
 
@@ -313,7 +302,7 @@ export function UxWorkbench({ onNavigateSection, onResetDemo }: UxWorkbenchProps
                 </p>
               </div>
               <span className="font-mono text-xs font-bold text-[#059669]">
-                tn.signali.app · minSdk 23 / targetSdk 34
+                tn.signali.app · minSdk 23 / targetSdk 35
               </span>
             </div>
 
@@ -321,19 +310,19 @@ export function UxWorkbench({ onNavigateSection, onResetDemo }: UxWorkbenchProps
               <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/80 p-4 space-y-1">
                 <p className="font-bold text-[#0F172A]">1. Prérequis &amp; Clé Release</p>
                 <p className="text-slate-600 leading-relaxed">
-                  Flutter 3.24+, Java 17 et Android SDK 34. Générez votre keystore .jks via keytool ou utilisez le mode debug pour tester sans clé.
+                  Flutter 3.24+, Java 17 et Android SDK 35. Générez votre keystore .jks via keytool ou utilisez le mode debug pour tester sans clé.
                 </p>
               </div>
               <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/80 p-4 space-y-1">
-                <p className="font-bold text-[#0F172A]">2. Variables &amp; Permissions</p>
+                <p className="font-bold text-[#0F172A]">2. Icônes &amp; Permissions</p>
                 <p className="text-slate-600 leading-relaxed">
-                  Injectez API_BASE_URL avec --dart-define. AndroidManifest déclare uniquement CAMERA, ACCESS_FINE_LOCATION et INTERNET (zéro accès galerie).
+                  Icônes officielles intégrées dans mipmap-mdpi à xxxhdpi. AndroidManifest déclare CAMERA, ACCESS_FINE_LOCATION et INTERNET (zéro accès galerie).
                 </p>
               </div>
               <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/80 p-4 space-y-1">
-                <p className="font-bold text-[#0F172A]">3. Build Local ou GitHub CI</p>
+                <p className="font-bold text-[#0F172A]">3. Purge &amp; Build APK</p>
                 <p className="text-slate-600 leading-relaxed">
-                  Exécutez flutter build apk --release ou lancez le workflow GitHub Actions pour télécharger app-release.apk.
+                  Exécutez npm run reset:test-data avant production, puis flutter build apk --release ou lancez le workflow GitHub Actions.
                 </p>
               </div>
             </div>

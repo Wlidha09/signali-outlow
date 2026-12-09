@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ShieldCheck } from 'lucide-react';
 import { AuthorityPortal } from './components/authority/AuthorityPortal';
 import { AccueilWalletScreen } from './components/screens/AccueilWalletScreen';
@@ -6,40 +6,55 @@ import { KycAuthScreen } from './components/screens/KycAuthScreen';
 import { PortefeuilleScreen } from './components/screens/PortefeuilleScreen';
 import { SignalerFlowScreen } from './components/screens/SignalerFlowScreen';
 import { UxWorkbench } from './components/specs/UxWorkbench';
-import {
-  INITIAL_BALANCE_TND,
-  INITIAL_CITIZEN,
-  INITIAL_REPORTS,
-  INITIAL_WITHDRAWALS,
-} from './data/seedData';
 import type {
   AppSection,
   CitizenReport,
   CitizenUser,
   InfractionCategory,
-  PayoutChannel,
   ReportStep,
   WithdrawalRecord,
 } from './types/signali';
-import {
-  applyWithdrawalTransaction,
-  rejectReportByAuthority,
-  validateReportByAuthority,
-} from './utils/signaliLogic';
+import { signaliApi } from './utils/apiClient';
 
 export default function App() {
   const [section, setSection] = useState<AppSection>('accueil');
   const [reportStep, setReportStep] = useState<ReportStep>('category');
-  const [user, setUser] = useState<CitizenUser>(INITIAL_CITIZEN);
-  const [balanceTnd, setBalanceTnd] = useState<number>(INITIAL_BALANCE_TND);
-  const [reports, setReports] = useState<CitizenReport[]>(INITIAL_REPORTS);
-  const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>(INITIAL_WITHDRAWALS);
+  const [citizenToken, setCitizenToken] = useState<string | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [user, setUser] = useState<CitizenUser | null>(null);
+  const [balanceTnd, setBalanceTnd] = useState<number>(0);
+  const [reports, setReports] = useState<CitizenReport[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<InfractionCategory>('circulation');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   useEffect(() => {
     document.body.dataset.section = section;
   }, [section]);
+
+  const refreshBootstrap = useCallback(async (token: string | null) => {
+    try {
+      const data = await signaliApi.bootstrap(token);
+      if (data.authenticated && data.user) {
+        setUser(data.user);
+        setBalanceTnd(data.balanceTnd);
+        setReports(data.reports);
+        setWithdrawals(data.withdrawals);
+      } else {
+        setUser(null);
+        setBalanceTnd(0);
+        setReports([]);
+        setWithdrawals([]);
+        if (token) setCitizenToken(null);
+      }
+    } catch {
+      // Garde l'état courant propre si hors-ligne
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshBootstrap(citizenToken);
+  }, [citizenToken, refreshBootstrap]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -61,71 +76,26 @@ export default function App() {
     showToast(`Signalement ${newReport.id} enregistré · Statut : En attente`);
   };
 
-  const handleConfirmWithdrawal = (
-    amountTnd: number,
-    channel: PayoutChannel,
-    destination: string
-  ) => {
-    const { newBalanceTnd, record } = applyWithdrawalTransaction(
-      balanceTnd,
-      amountTnd,
-      channel,
-      destination,
-      'Aujourd’hui · 14:25'
-    );
+  const handleWithdrawalSuccess = (newBalanceTnd: number, record: WithdrawalRecord) => {
     setBalanceTnd(newBalanceTnd);
     setWithdrawals((prev) => [record, ...prev]);
-    showToast(`Retrait de ${amountTnd.toFixed(2)} TND vers ${channel} initié`);
+    showToast(`Retrait de ${record.amountTnd.toFixed(2)} TND vers ${record.channel} initié`);
   };
 
-  const handleChangePayoutChannel = (channel: PayoutChannel) => {
-    setUser((prev) => ({
-      ...prev,
-      payoutChannel: channel,
-      payoutDestination: channel === 'RIB' ? '08001234567890128841' : prev.phone,
-    }));
-  };
-
-  const handleCompleteKyc = (updatedUser: CitizenUser) => {
-    setUser(updatedUser);
+  const handleCompleteKyc = (payload: {
+    token: string;
+    user: CitizenUser;
+    balanceTnd: number;
+    reports: CitizenReport[];
+    withdrawals: WithdrawalRecord[];
+  }) => {
+    setCitizenToken(payload.token);
+    setUser(payload.user);
+    setBalanceTnd(payload.balanceTnd);
+    setReports(payload.reports);
+    setWithdrawals(payload.withdrawals);
     setSection('accueil');
-    showToast(`Identité CIN vérifiée · Canal ${updatedUser.payoutChannel} configuré`);
-  };
-
-  const handleAuthorityValidate = (reportId: string, approvedFineTnd: number) => {
-    const target = reports.find((r) => r.id === reportId);
-    if (!target || target.status !== 'en_attente') return;
-
-    const { updatedReport, citizenCreditTnd, trustScoreDelta } = validateReportByAuthority(
-      target,
-      approvedFineTnd
-    );
-    setReports((prev) => prev.map((r) => (r.id === reportId ? updatedReport : r)));
-    setBalanceTnd((prev) => Math.round((prev + citizenCreditTnd) * 100) / 100);
-    setUser((prev) => ({
-      ...prev,
-      trustScore: Math.min(100, prev.trustScore + trustScoreDelta),
-    }));
-  };
-
-  const handleAuthorityReject = (reportId: string, reason: string) => {
-    const target = reports.find((r) => r.id === reportId);
-    if (!target || target.status !== 'en_attente') return;
-
-    const res = rejectReportByAuthority(target, reason);
-    if (!res.valid || !res.updatedReport) return;
-    setReports((prev) => prev.map((r) => (r.id === reportId ? res.updatedReport! : r)));
-  };
-
-  const handleResetDemo = () => {
-    setUser(INITIAL_CITIZEN);
-    setBalanceTnd(INITIAL_BALANCE_TND);
-    setReports(INITIAL_REPORTS);
-    setWithdrawals(INITIAL_WITHDRAWALS);
-    setSelectedCategory('circulation');
-    setReportStep('category');
-    setSection('accueil');
-    showToast('Données de démonstration réinitialisées');
+    showToast(`Identité CIN vérifiée · Canal ${payload.user.payoutChannel} configuré`);
   };
 
   const navItems: Array<{ id: AppSection; label: string }> = [
@@ -138,22 +108,26 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F1F5F9] text-[#0F172A] flex flex-col">
-      {/* Clean 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
         <div className="max-w-[1380px] mx-auto px-4 lg:px-6 h-16 flex items-center justify-between gap-4 lg:gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
           <a
             href="#accueil"
             onClick={(e) => {
               e.preventDefault();
               navigateToSection('accueil');
             }}
-            className="font-display text-xl font-extrabold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0"
+            className="font-display text-xl font-extrabold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0 flex items-center gap-2.5"
           >
-            Signali
+            <img
+              src="/favicon-32x32.png"
+              alt=""
+              width={26}
+              height={26}
+              className="rounded-lg"
+            />
+            <span>Signali</span>
           </a>
 
-          {/* Zone 2: 5 Single-line Nav Links */}
           <nav
             aria-label="Navigation principale Signali"
             className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600"
@@ -177,7 +151,6 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
           <div className="shrink-0">
             <button
               type="button"
@@ -194,7 +167,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Compact Mobile Nav Strip (only on <768px viewports, zero phone bezel) */}
         <nav
           aria-label="Navigation rapide mobile"
           className="md:hidden border-t border-slate-100 px-3 py-1.5 flex flex-wrap items-center gap-1"
@@ -219,7 +191,6 @@ export default function App() {
         </nav>
       </header>
 
-      {/* Global Feedback Banner */}
       {toastMessage && (
         <div className="max-w-[1380px] w-full mx-auto px-4 lg:px-6 pt-4">
           <div
@@ -232,7 +203,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Full-Frame Active Screen */}
       <main className="flex-1">
         {section === 'accueil' && (
           <AccueilWalletScreen
@@ -249,21 +219,24 @@ export default function App() {
         {section === 'signaler' && (
           <SignalerFlowScreen
             step={reportStep}
+            citizenToken={citizenToken}
             onChangeStep={setReportStep}
             selectedCategory={selectedCategory}
             onSelectCategory={setSelectedCategory}
             onSubmitReport={handleSubmitReport}
             onCancelToHome={() => navigateToSection('accueil')}
+            onOpenKyc={() => navigateToSection('kyc')}
           />
         )}
 
         {section === 'portefeuille' && (
           <PortefeuilleScreen
             user={user}
+            citizenToken={citizenToken}
             balanceTnd={balanceTnd}
             withdrawals={withdrawals}
-            onConfirmWithdrawal={handleConfirmWithdrawal}
-            onChangePayoutChannel={handleChangePayoutChannel}
+            onWithdrawalSuccess={handleWithdrawalSuccess}
+            onOpenKyc={() => navigateToSection('kyc')}
           />
         )}
 
@@ -277,19 +250,15 @@ export default function App() {
 
         {section === 'autorites' && (
           <AuthorityPortal
-            reports={reports}
-            citizen={user}
-            onValidateReport={handleAuthorityValidate}
-            onRejectReport={handleAuthorityReject}
+            adminToken={adminToken}
+            onAdminAuthenticated={setAdminToken}
+            onDataMutated={() => refreshBootstrap(citizenToken)}
             onBackToCitizen={() => navigateToSection('accueil')}
           />
         )}
 
         {section === 'design_system' && (
-          <UxWorkbench
-            onNavigateSection={navigateToSection}
-            onResetDemo={handleResetDemo}
-          />
+          <UxWorkbench onNavigateSection={navigateToSection} />
         )}
       </main>
     </div>

@@ -1,7 +1,66 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../models/signali_models.dart';
+
+class SignaliApiException implements Exception {
+  final String message;
+  final int statusCode;
+  final String code;
+
+  const SignaliApiException({
+    required this.message,
+    required this.statusCode,
+    required this.code,
+  });
+
+  @override
+  String toString() => message;
+}
+
+class OtpRequestOutcome {
+  final bool sent;
+  final int expiresInSeconds;
+  final String? sandboxOtpPreview;
+
+  const OtpRequestOutcome({
+    required this.sent,
+    required this.expiresInSeconds,
+    this.sandboxOtpPreview,
+  });
+}
+
+class AdminStatusOutcome {
+  final bool envPasscodeConfigured;
+  final bool needsInitialClaim;
+  final SignaliStats stats;
+
+  const AdminStatusOutcome({
+    required this.envPasscodeConfigured,
+    required this.needsInitialClaim,
+    required this.stats,
+  });
+}
+
+class ResetTestOutcome {
+  final int clearedUsers;
+  final int clearedReports;
+  final int clearedWithdrawals;
+  final int clearedMediaFiles;
+  final int preservedAdmins;
+  final SignaliStats stats;
+
+  const ResetTestOutcome({
+    required this.clearedUsers,
+    required this.clearedReports,
+    required this.clearedWithdrawals,
+    required this.clearedMediaFiles,
+    required this.preservedAdmins,
+    required this.stats,
+  });
+}
 
 class SignaliApiService {
   static const String baseUrl = String.fromEnvironment(
@@ -9,273 +68,470 @@ class SignaliApiService {
     defaultValue: 'https://api.signali.tn',
   );
 
+  static const int maxImageBytes = 5 * 1024 * 1024;
+  static const Duration _requestTimeout = Duration(seconds: 12);
+
   final http.Client _client;
   SignaliApiService({http.Client? client}) : _client = client ?? http.Client();
 
-  Future<bool> requestSmsOtp({
+  Map<String, String> _headers({String? bearerToken, bool jsonBody = true}) {
+    final headers = <String, String>{
+      'Accept': 'application/json',
+    };
+    if (jsonBody) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (bearerToken != null && bearerToken.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $bearerToken';
+    }
+    return headers;
+  }
+
+  Map<String, dynamic> _decodeJson(http.Response res) {
+    if (res.body.isEmpty) {
+      return <String, dynamic>{};
+    }
+    try {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map<String, dynamic>) {
+        return decoded;
+      }
+      return <String, dynamic>{};
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
+  Never _throwForResponse(http.Response res) {
+    final payload = _decodeJson(res);
+    throw SignaliApiException(
+      message: (payload['error'] ?? 'Erreur serveur (${res.statusCode}).').toString(),
+      statusCode: res.statusCode,
+      code: (payload['code'] ?? 'HTTP_${res.statusCode}').toString(),
+    );
+  }
+
+  Future<http.Response> _send(Future<http.Response> Function() fn) async {
+    try {
+      final res = await fn().timeout(_requestTimeout);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        _throwForResponse(res);
+      }
+      return res;
+    } on SignaliApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const SignaliApiException(
+        message: 'Délai réseau dépassé. Vérifiez la connexion au serveur Signali.',
+        statusCode: 408,
+        code: 'NETWORK_TIMEOUT',
+      );
+    } on SocketException {
+      throw const SignaliApiException(
+        message: 'Serveur Signali inaccessible. Vérifiez votre connexion Internet.',
+        statusCode: 0,
+        code: 'NETWORK_UNREACHABLE',
+      );
+    } on http.ClientException {
+      throw const SignaliApiException(
+        message: 'Connexion réseau interrompue avec le serveur Signali.',
+        statusCode: 0,
+        code: 'CLIENT_NETWORK_ERROR',
+      );
+    }
+  }
+
+  Future<Map<String, dynamic>> bootstrap({String? citizenToken}) async {
+    final res = await _send(
+      () => _client.get(
+        Uri.parse('$baseUrl/api/bootstrap'),
+        headers: _headers(bearerToken: citizenToken, jsonBody: false),
+      ),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<OtpRequestOutcome> requestSmsOtp({
     required String cin,
     required String phone,
   }) async {
-    try {
-      final res = await _client
-          .post(
-            Uri.parse('$baseUrl/api/auth/request-otp'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'cin': cin, 'phone': '+216$phone'}),
-          )
-          .timeout(const Duration(seconds: 5));
-      return res.statusCode >= 200 && res.statusCode < 300;
-    } catch (_) {
-      // Permet de tester l'APK hors-ligne tant que le backend n'est pas déployé
-      return true;
-    }
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/auth/request-otp'),
+        headers: _headers(),
+        body: jsonEncode({
+          'cin': cin.trim(),
+          'phone': SignaliValidators.normalizePhone(phone),
+        }),
+      ),
+    );
+    final data = _decodeJson(res);
+    return OtpRequestOutcome(
+      sent: data['sent'] == true,
+      expiresInSeconds: (data['expiresInSeconds'] as num?)?.toInt() ?? 300,
+      sandboxOtpPreview: data['sandboxOtpPreview']?.toString(),
+    );
   }
 
-  Future<bool> submitKycProfile({
-    required CitizenUser user,
+  Future<Map<String, dynamic>> verifyKycProfile({
+    required String fullName,
+    required String cin,
+    required String phone,
     required String otpCode,
+    required PayoutChannel channel,
+    required String destination,
   }) async {
-    try {
-      final res = await _client
-          .post(
-            Uri.parse('$baseUrl/api/auth/verify-kyc'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'cin': user.cin,
-              'phone': '+216${user.phone}',
-              'otp': otpCode,
-              'payoutChannel': SignaliValidators.channelLabel(user.payoutChannel),
-              'payoutDestination': user.payoutDestination,
-            }),
-          )
-          .timeout(const Duration(seconds: 5));
-      return res.statusCode >= 200 && res.statusCode < 300;
-    } catch (_) {
-      return true;
-    }
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/auth/verify-kyc'),
+        headers: _headers(),
+        body: jsonEncode({
+          'fullName': fullName.trim().isEmpty ? 'Citoyen Vérifié' : fullName.trim(),
+          'cin': cin.trim(),
+          'phone': SignaliValidators.normalizePhone(phone),
+          'otp': otpCode.trim(),
+          'payoutChannel': SignaliValidators.channelLabel(channel),
+          'payoutDestination': destination.replaceAll(RegExp(r'\s+'), ''),
+        }),
+      ),
+    );
+    return _decodeJson(res);
   }
 
-  Future<bool> submitReport(CitizenReport report) async {
+  Future<CitizenReport> submitReport({
+    required String citizenToken,
+    required InfractionCategory category,
+    required String subCategory,
+    required String location,
+    required String gpsCoords,
+    required String timestamp,
+    required String localEvidencePath,
+    String? licensePlate,
+  }) async {
+    final file = File(localEvidencePath);
+    if (!await file.exists()) {
+      throw const SignaliApiException(
+        message: 'La photo capturée est introuvable sur l’appareil.',
+        statusCode: 400,
+        code: 'MISSING_LOCAL_FILE',
+      );
+    }
+    final byteLength = await file.length();
+    if (byteLength <= 0 || byteLength > maxImageBytes) {
+      throw const SignaliApiException(
+        message: 'Image invalide ou supérieure à 5 Mo.',
+        statusCode: 413,
+        code: 'INVALID_IMAGE_SIZE',
+      );
+    }
+    final lowerPath = localEvidencePath.toLowerCase();
+    final validExt = lowerPath.endsWith('.jpg') ||
+        lowerPath.endsWith('.jpeg') ||
+        lowerPath.endsWith('.png') ||
+        lowerPath.endsWith('.webp');
+    if (!validExt) {
+      throw const SignaliApiException(
+        message: 'Format d’image non autorisé (JPEG, PNG ou WebP requis).',
+        statusCode: 415,
+        code: 'UNSUPPORTED_IMAGE_EXTENSION',
+      );
+    }
+
     try {
       final request = http.MultipartRequest(
         'POST',
         Uri.parse('$baseUrl/api/reports'),
       );
-      request.fields['id'] = report.id;
-      request.fields['category'] = report.category.name;
-      request.fields['subCategory'] = report.subCategory;
-      request.fields['gpsCoords'] = report.gpsCoords;
-      request.fields['timestamp'] = report.timestamp;
-      if (report.licensePlate != null && report.licensePlate!.isNotEmpty) {
-        request.fields['licensePlate'] = report.licensePlate!;
+      request.headers.addAll(_headers(bearerToken: citizenToken, jsonBody: false));
+      request.fields['category'] = category.name;
+      request.fields['subCategory'] = subCategory.trim();
+      request.fields['location'] = location.trim();
+      request.fields['gpsCoords'] = gpsCoords.trim();
+      request.fields['timestamp'] = timestamp.trim();
+      if (licensePlate != null && licensePlate.trim().isNotEmpty) {
+        request.fields['licensePlate'] = SignaliValidators.normalizePlate(licensePlate);
       }
-      if (report.localEvidencePath != null && report.localEvidencePath!.isNotEmpty) {
-        request.files.add(
-          await http.MultipartFile.fromPath('evidence', report.localEvidencePath!),
+      request.files.add(await http.MultipartFile.fromPath('evidence', localEvidencePath));
+
+      final streamed = await request.send().timeout(_requestTimeout);
+      final res = await http.Response.fromStream(streamed);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        _throwForResponse(res);
+      }
+      final data = _decodeJson(res);
+      final reportJson = data['report'];
+      if (reportJson is! Map<String, dynamic>) {
+        throw const SignaliApiException(
+          message: 'Réponse serveur invalide lors de l’envoi du signalement.',
+          statusCode: 500,
+          code: 'INVALID_SERVER_PAYLOAD',
         );
       }
-      final res = await request.send().timeout(const Duration(seconds: 8));
-      return res.statusCode >= 200 && res.statusCode < 300;
-    } catch (_) {
-      return true;
+      return CitizenReport.fromJson(reportJson);
+    } on SignaliApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const SignaliApiException(
+        message: 'Délai dépassé lors du téléversement de la preuve photo.',
+        statusCode: 408,
+        code: 'UPLOAD_TIMEOUT',
+      );
+    } on SocketException {
+      throw const SignaliApiException(
+        message: 'Connexion impossible au serveur Signali pour envoyer le signalement.',
+        statusCode: 0,
+        code: 'NETWORK_UNREACHABLE',
+      );
     }
   }
 
-  Future<FineDistribution> validateReportOnBackend({
-    required String reportId,
-    required double approvedFineTnd,
-  }) async {
-    final split = FineDistribution.compute(approvedFineTnd);
-    try {
-      await _client
-          .post(
-            Uri.parse('$baseUrl/api/authority/reports/$reportId/validate'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'approvedFineTnd': split.totalFineTnd,
-              'citizenShareTnd': split.citizenShareTnd,
-              'stateShareTnd': split.stateShareTnd,
-              'platformShareTnd': split.platformShareTnd,
-            }),
-          )
-          .timeout(const Duration(seconds: 5));
-    } catch (_) {
-      // Fallback local déterministe 70% / 25% / 5%
-    }
-    return split;
-  }
-
-  Future<void> rejectReportOnBackend({
-    required String reportId,
-    required String reason,
-  }) async {
-    try {
-      await _client
-          .post(
-            Uri.parse('$baseUrl/api/authority/reports/$reportId/reject'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'reason': reason}),
-          )
-          .timeout(const Duration(seconds: 5));
-    } catch (_) {}
-  }
-
-  Future<bool> requestWithdrawal({
+  Future<Map<String, dynamic>> requestWithdrawal({
+    required String citizenToken,
     required double amountTnd,
     required PayoutChannel channel,
     required String destination,
   }) async {
-    try {
-      final res = await _client
-          .post(
-            Uri.parse('$baseUrl/api/wallet/withdraw'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'amountTnd': amountTnd,
-              'channel': SignaliValidators.channelLabel(channel),
-              'destination': destination,
-            }),
-          )
-          .timeout(const Duration(seconds: 5));
-      return res.statusCode >= 200 && res.statusCode < 300;
-    } catch (_) {
-      return true;
-    }
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/wallet/withdraw'),
+        headers: _headers(bearerToken: citizenToken),
+        body: jsonEncode({
+          'amountTnd': amountTnd,
+          'channel': SignaliValidators.channelLabel(channel),
+          'destination': destination.replaceAll(RegExp(r'\s+'), ''),
+        }),
+      ),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<AdminStatusOutcome> fetchAdminStatus() async {
+    final res = await _send(
+      () => _client.get(
+        Uri.parse('$baseUrl/api/admin/status'),
+        headers: _headers(jsonBody: false),
+      ),
+    );
+    final data = _decodeJson(res);
+    return AdminStatusOutcome(
+      envPasscodeConfigured: data['envPasscodeConfigured'] == true,
+      needsInitialClaim: data['needsInitialClaim'] == true,
+      stats: SignaliStats.fromJson((data['stats'] as Map<String, dynamic>?) ?? {}),
+    );
+  }
+
+  Future<String> adminBootstrapClaim({
+    required String email,
+    required String password,
+  }) async {
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/admin/bootstrap-claim'),
+        headers: _headers(),
+        body: jsonEncode({'email': email.trim(), 'password': password}),
+      ),
+    );
+    final data = _decodeJson(res);
+    return (data['token'] ?? '').toString();
+  }
+
+  Future<String> adminLogin({
+    required String email,
+    required String password,
+  }) async {
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/admin/login'),
+        headers: _headers(),
+        body: jsonEncode({'email': email.trim(), 'password': password}),
+      ),
+    );
+    final data = _decodeJson(res);
+    return (data['token'] ?? '').toString();
+  }
+
+  Future<List<CitizenReport>> fetchAuthorityReports({required String adminToken}) async {
+    final res = await _send(
+      () => _client.get(
+        Uri.parse('$baseUrl/api/authority/reports'),
+        headers: _headers(bearerToken: adminToken, jsonBody: false),
+      ),
+    );
+    final data = _decodeJson(res);
+    final rawList = (data['reports'] as List<dynamic>?) ?? <dynamic>[];
+    return rawList
+        .whereType<Map<String, dynamic>>()
+        .map(CitizenReport.fromJson)
+        .toList();
+  }
+
+  Future<FineDistribution> validateReportOnBackend({
+    required String adminToken,
+    required String reportId,
+    required double approvedFineTnd,
+  }) async {
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/authority/reports/$reportId/validate'),
+        headers: _headers(bearerToken: adminToken),
+        body: jsonEncode({'approvedFineTnd': approvedFineTnd}),
+      ),
+    );
+    final data = _decodeJson(res);
+    final dist = (data['distribution'] as Map<String, dynamic>?) ?? <String, dynamic>{};
+    return FineDistribution(
+      totalFineTnd: (dist['totalFineTnd'] as num?)?.toDouble() ?? approvedFineTnd,
+      citizenShareTnd: (dist['citizenShareTnd'] as num?)?.toDouble() ??
+          FineDistribution.compute(approvedFineTnd).citizenShareTnd,
+      stateShareTnd: (dist['stateShareTnd'] as num?)?.toDouble() ??
+          FineDistribution.compute(approvedFineTnd).stateShareTnd,
+      platformShareTnd: (dist['platformShareTnd'] as num?)?.toDouble() ??
+          FineDistribution.compute(approvedFineTnd).platformShareTnd,
+    );
+  }
+
+  Future<void> rejectReportOnBackend({
+    required String adminToken,
+    required String reportId,
+    required String reason,
+  }) async {
+    await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/authority/reports/$reportId/reject'),
+        headers: _headers(bearerToken: adminToken),
+        body: jsonEncode({'reason': reason.trim()}),
+      ),
+    );
+  }
+
+  Future<ResetTestOutcome> resetTestData({required String adminToken}) async {
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/admin/reset-test-data'),
+        headers: _headers(bearerToken: adminToken),
+        body: jsonEncode(<String, dynamic>{}),
+      ),
+    );
+    final data = _decodeJson(res);
+    return ResetTestOutcome(
+      clearedUsers: (data['clearedUsers'] as num?)?.toInt() ?? 0,
+      clearedReports: (data['clearedReports'] as num?)?.toInt() ?? 0,
+      clearedWithdrawals: (data['clearedWithdrawals'] as num?)?.toInt() ?? 0,
+      clearedMediaFiles: (data['clearedMediaFiles'] as num?)?.toInt() ?? 0,
+      preservedAdmins: (data['preservedAdmins'] as num?)?.toInt() ?? 0,
+      stats: SignaliStats.fromJson((data['stats'] as Map<String, dynamic>?) ?? {}),
+    );
   }
 }
 
 class SignaliStore extends ChangeNotifier {
   final SignaliApiService api;
 
-  CitizenUser user = const CitizenUser(
-    fullName: 'Youssef Ben Ali',
-    cin: '09841234',
-    phone: '22458910',
-    trustScore: 94,
-    payoutChannel: PayoutChannel.d17,
-    payoutDestination: '22458910',
-    verified: true,
-  );
-
-  double balanceTnd = 42.00;
-
-  List<CitizenReport> reports = [
-    const CitizenReport(
-      id: 'SIG-849201',
-      category: InfractionCategory.circulation,
-      subCategory: 'Stationnement sur passage piéton',
-      location: 'Av. Habib Bourguiba, Tunis',
-      gpsCoords: '36.7992° N, 10.1802° E',
-      timestamp: 'Aujourd’hui · 11:40',
-      licensePlate: '123 TUN 4567',
-      status: ReportStatus.valide,
-      totalFineTnd: 60.00,
-      citizenRewardTnd: 42.00,
-    ),
-    const CitizenReport(
-      id: 'SIG-849155',
-      category: InfractionCategory.proprete,
-      subCategory: 'Dépôt sauvage de gravats',
-      location: 'Rue de Marseille, Lafayette',
-      gpsCoords: '36.8065° N, 10.1815° E',
-      timestamp: 'Hier · 16:15',
-      status: ReportStatus.enAttente,
-      totalFineTnd: 100.00,
-      citizenRewardTnd: 70.00,
-    ),
-    const CitizenReport(
-      id: 'SIG-848902',
-      category: InfractionCategory.urbanisme,
-      subCategory: 'Empiètement chantier sur trottoir',
-      location: 'Rue El Jazira, Médina',
-      gpsCoords: '36.7948° N, 10.1729° E',
-      timestamp: '04 Déc · 09:20',
-      status: ReportStatus.rejete,
-      totalFineTnd: 200.00,
-      citizenRewardTnd: 0.00,
-      rejectionReason: 'Autorisation municipale valide affichée sur place',
-    ),
-  ];
-
-  List<WithdrawalRecord> withdrawals = [
-    const WithdrawalRecord(
-      id: 'RET-1024',
-      amountTnd: 42.00,
-      channel: PayoutChannel.d17,
-      destination: 'D17 · 22 ••• 910',
-      dateLabel: '02 Déc 2026 · 18:04',
-      status: WithdrawalStatus.complete,
-      reference: 'TN-D17-908412',
-    ),
-    const WithdrawalRecord(
-      id: 'RET-0991',
-      amountTnd: 70.00,
-      channel: PayoutChannel.flouci,
-      destination: 'Flouci · 22 ••• 910',
-      dateLabel: '21 Nov 2026 · 10:12',
-      status: WithdrawalStatus.complete,
-      reference: 'TN-FLC-774129',
-    ),
-  ];
+  String? citizenToken;
+  String? adminToken;
+  CitizenUser? user;
+  double balanceTnd = 0.0;
+  List<CitizenReport> reports = <CitizenReport>[];
+  List<CitizenReport> authorityReports = <CitizenReport>[];
+  List<WithdrawalRecord> withdrawals = <WithdrawalRecord>[];
+  SignaliStats stats = const SignaliStats();
 
   SignaliStore({SignaliApiService? api}) : api = api ?? SignaliApiService();
 
+  Future<void> refreshSession() async {
+    final data = await api.bootstrap(citizenToken: citizenToken);
+    final statsJson = data['stats'] as Map<String, dynamic>?;
+    if (statsJson != null) {
+      stats = SignaliStats.fromJson(statsJson);
+    }
+    if (data['authenticated'] == true && data['user'] is Map<String, dynamic>) {
+      user = CitizenUser.fromJson(data['user'] as Map<String, dynamic>);
+      balanceTnd = (data['balanceTnd'] as num?)?.toDouble() ?? user!.balanceTnd;
+      reports = ((data['reports'] as List<dynamic>?) ?? <dynamic>[])
+          .whereType<Map<String, dynamic>>()
+          .map(CitizenReport.fromJson)
+          .toList();
+      withdrawals = ((data['withdrawals'] as List<dynamic>?) ?? <dynamic>[])
+          .whereType<Map<String, dynamic>>()
+          .map(WithdrawalRecord.fromJson)
+          .toList();
+    } else {
+      citizenToken = null;
+      user = null;
+      balanceTnd = 0.0;
+      reports = <CitizenReport>[];
+      withdrawals = <WithdrawalRecord>[];
+    }
+    notifyListeners();
+  }
+
   Future<void> completeKyc({
+    required String fullName,
     required String cin,
     required String phone,
     required String otpCode,
     required PayoutChannel channel,
     required String destination,
   }) async {
-    final nextUser = user.copyWith(
+    final data = await api.verifyKycProfile(
+      fullName: fullName,
       cin: cin,
       phone: phone,
-      payoutChannel: channel,
-      payoutDestination: destination,
-      verified: true,
+      otpCode: otpCode,
+      channel: channel,
+      destination: destination,
     );
-    await api.submitKycProfile(user: nextUser, otpCode: otpCode);
-    user = nextUser;
+    citizenToken = (data['token'] ?? '').toString();
+    if (citizenToken == null || citizenToken!.isEmpty || data['user'] is! Map<String, dynamic>) {
+      throw const SignaliApiException(
+        message: 'Jeton citoyen manquant dans la réponse KYC.',
+        statusCode: 500,
+        code: 'MISSING_CITIZEN_TOKEN',
+      );
+    }
+    user = CitizenUser.fromJson(data['user'] as Map<String, dynamic>);
+    balanceTnd = (data['balanceTnd'] as num?)?.toDouble() ?? user!.balanceTnd;
+    reports = ((data['reports'] as List<dynamic>?) ?? <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .map(CitizenReport.fromJson)
+        .toList();
+    withdrawals = ((data['withdrawals'] as List<dynamic>?) ?? <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .map(WithdrawalRecord.fromJson)
+        .toList();
     notifyListeners();
   }
 
-  Future<void> addReport(CitizenReport report) async {
-    await api.submitReport(report);
-    reports = [report, ...reports];
-    notifyListeners();
-  }
-
-  Future<FineDistribution> validateReport(String reportId, double fineTnd) async {
-    final split = await api.validateReportOnBackend(
-      reportId: reportId,
-      approvedFineTnd: fineTnd,
+  Future<CitizenReport> submitNewReport({
+    required InfractionCategory category,
+    required String subCategory,
+    required String location,
+    required String gpsCoords,
+    required String timestamp,
+    required String localEvidencePath,
+    String? licensePlate,
+  }) async {
+    final token = citizenToken;
+    if (token == null || token.isEmpty || user == null) {
+      throw const SignaliApiException(
+        message: 'Vérification KYC requise avant d’envoyer un signalement.',
+        statusCode: 401,
+        code: 'KYC_REQUIRED',
+      );
+    }
+    final created = await api.submitReport(
+      citizenToken: token,
+      category: category,
+      subCategory: subCategory,
+      location: location,
+      gpsCoords: gpsCoords,
+      timestamp: timestamp,
+      localEvidencePath: localEvidencePath,
+      licensePlate: licensePlate,
     );
-    reports = reports.map((r) {
-      if (r.id != reportId) return r;
-      return r.copyWith(
-        status: ReportStatus.valide,
-        totalFineTnd: split.totalFineTnd,
-        citizenRewardTnd: split.citizenShareTnd,
-        rejectionReason: null,
-      );
-    }).toList();
-    balanceTnd = double.parse((balanceTnd + split.citizenShareTnd).toStringAsFixed(2));
-    user = user.copyWith(trustScore: (user.trustScore + 2).clamp(0, 100));
+    reports = <CitizenReport>[created, ...reports];
     notifyListeners();
-    return split;
-  }
-
-  Future<void> rejectReport(String reportId, String reason) async {
-    await api.rejectReportOnBackend(reportId: reportId, reason: reason);
-    reports = reports.map((r) {
-      if (r.id != reportId) return r;
-      return r.copyWith(
-        status: ReportStatus.rejete,
-        citizenRewardTnd: 0,
-        rejectionReason: reason.trim(),
-      );
-    }).toList();
-    notifyListeners();
+    return created;
   }
 
   Future<WithdrawalRecord> requestPayout({
@@ -283,26 +539,131 @@ class SignaliStore extends ChangeNotifier {
     required PayoutChannel channel,
     required String destination,
   }) async {
-    await api.requestWithdrawal(
+    final token = citizenToken;
+    if (token == null || token.isEmpty || user == null) {
+      throw const SignaliApiException(
+        message: 'Connectez-vous via KYC avant de demander un retrait.',
+        statusCode: 401,
+        code: 'KYC_REQUIRED',
+      );
+    }
+    final data = await api.requestWithdrawal(
+      citizenToken: token,
       amountTnd: amountTnd,
       channel: channel,
       destination: destination,
     );
-    balanceTnd = double.parse((balanceTnd - amountTnd).clamp(0, 999999).toStringAsFixed(2));
-    final code = SignaliValidators.channelLabel(channel).toUpperCase();
-    final record = WithdrawalRecord(
-      id: 'RET-${DateTime.now().millisecondsSinceEpoch % 9000 + 1000}',
-      amountTnd: amountTnd,
-      channel: channel,
-      destination: channel == PayoutChannel.rib
-          ? 'RIB •••• ${destination.substring(destination.length - 4)}'
-          : '${SignaliValidators.channelLabel(channel)} · ${destination.substring(0, 2)} ••• ${destination.substring(destination.length - 3)}',
-      dateLabel: 'Aujourd’hui',
-      status: WithdrawalStatus.enCours,
-      reference: 'TN-$code-${DateTime.now().millisecondsSinceEpoch % 900000 + 100000}',
+    balanceTnd = (data['newBalanceTnd'] as num?)?.toDouble() ??
+        double.parse((balanceTnd - amountTnd).clamp(0, 999999).toStringAsFixed(2));
+    final record = WithdrawalRecord.fromJson(
+      (data['record'] as Map<String, dynamic>?) ?? <String, dynamic>{},
     );
-    withdrawals = [record, ...withdrawals];
+    withdrawals = <WithdrawalRecord>[record, ...withdrawals];
     notifyListeners();
     return record;
+  }
+
+  Future<void> authenticateAdmin({
+    required String email,
+    required String password,
+    required bool initialClaim,
+  }) async {
+    final token = initialClaim
+        ? await api.adminBootstrapClaim(email: email, password: password)
+        : await api.adminLogin(email: email, password: password);
+    if (token.isEmpty) {
+      throw const SignaliApiException(
+        message: 'Jeton administrateur introuvable.',
+        statusCode: 500,
+        code: 'MISSING_ADMIN_TOKEN',
+      );
+    }
+    adminToken = token;
+    authorityReports = await api.fetchAuthorityReports(adminToken: token);
+    notifyListeners();
+  }
+
+  Future<void> refreshAuthorityQueue() async {
+    final token = adminToken;
+    if (token == null || token.isEmpty) return;
+    authorityReports = await api.fetchAuthorityReports(adminToken: token);
+    notifyListeners();
+  }
+
+  Future<FineDistribution> validateReport(String reportId, double fineTnd) async {
+    final token = adminToken;
+    if (token == null || token.isEmpty) {
+      throw const SignaliApiException(
+        message: 'Connexion autorité requise.',
+        statusCode: 401,
+        code: 'ADMIN_REQUIRED',
+      );
+    }
+    final split = await api.validateReportOnBackend(
+      adminToken: token,
+      reportId: reportId,
+      approvedFineTnd: fineTnd,
+    );
+    await refreshAuthorityQueue();
+    if (citizenToken != null) {
+      await refreshSession();
+    }
+    return split;
+  }
+
+  Future<void> rejectReport(String reportId, String reason) async {
+    final token = adminToken;
+    if (token == null || token.isEmpty) {
+      throw const SignaliApiException(
+        message: 'Connexion autorité requise.',
+        statusCode: 401,
+        code: 'ADMIN_REQUIRED',
+      );
+    }
+    await api.rejectReportOnBackend(
+      adminToken: token,
+      reportId: reportId,
+      reason: reason,
+    );
+    await refreshAuthorityQueue();
+    if (citizenToken != null) {
+      await refreshSession();
+    }
+  }
+
+  Future<ResetTestOutcome> resetTestData() async {
+    final token = adminToken;
+    if (token == null || token.isEmpty) {
+      throw const SignaliApiException(
+        message: 'Authentification administrateur requise pour purger les données.',
+        statusCode: 401,
+        code: 'ADMIN_REQUIRED',
+      );
+    }
+    final outcome = await api.resetTestData(adminToken: token);
+    citizenToken = null;
+    user = null;
+    balanceTnd = 0.0;
+    reports = <CitizenReport>[];
+    authorityReports = <CitizenReport>[];
+    withdrawals = <WithdrawalRecord>[];
+    stats = outcome.stats;
+    notifyListeners();
+    return outcome;
+  }
+
+  void signOutCitizen() {
+    citizenToken = null;
+    user = null;
+    balanceTnd = 0.0;
+    reports = <CitizenReport>[];
+    withdrawals = <WithdrawalRecord>[];
+    notifyListeners();
+  }
+
+  void signOutAdmin() {
+    adminToken = null;
+    authorityReports = <CitizenReport>[];
+    notifyListeners();
   }
 }

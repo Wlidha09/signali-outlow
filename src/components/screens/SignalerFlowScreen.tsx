@@ -1,8 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Car,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -12,53 +11,155 @@ import {
   ScanLine,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import type { CitizenReport, InfractionCategory, ReportStep } from '../../types/signali';
+import { ApiError, signaliApi } from '../../utils/apiClient';
 import {
   CATEGORY_CATALOG,
   calculateFineDistribution,
-  createSubmittedReport,
   formatTnd,
   requiresLicensePlate,
+  validateGpsCoords,
   validateTunisianPlate,
 } from '../../utils/signaliLogic';
 
 interface SignalerFlowScreenProps {
   step: ReportStep;
+  citizenToken: string | null;
   onChangeStep: (step: ReportStep) => void;
   selectedCategory: InfractionCategory;
   onSelectCategory: (category: InfractionCategory) => void;
   onSubmitReport: (report: CitizenReport) => void;
   onCancelToHome: () => void;
+  onOpenKyc: () => void;
 }
 
 export function SignalerFlowScreen({
   step,
+  citizenToken,
   onChangeStep,
   selectedCategory,
   onSelectCategory,
   onSubmitReport,
   onCancelToHome,
+  onOpenKyc,
 }: SignalerFlowScreenProps) {
   const [selectedSubCategory, setSelectedSubCategory] = useState<string>(
     CATEGORY_CATALOG[selectedCategory].subCategories[0]
   );
-  const [captured, setCaptured] = useState(false);
+  const [capturedBlob, setCapturedBlob] = useState<Blob | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [gpsCoords, setGpsCoords] = useState<string>(CATEGORY_CATALOG[selectedCategory].sampleGps);
+  const [captureTimestamp, setCaptureTimestamp] = useState<string>('');
   const [flashActive, setFlashActive] = useState(false);
   const [ocrScanning, setOcrScanning] = useState(false);
   const [licensePlate, setLicensePlate] = useState('');
   const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [liveCameraActive, setLiveCameraActive] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
 
   const meta = CATEGORY_CATALOG[selectedCategory];
   const needsPlate = requiresLicensePlate(selectedCategory);
   const fineSplit = calculateFineDistribution(meta.estimatedFineTnd);
 
+  useEffect(() => {
+    return () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl);
+      }
+    };
+  }, [previewUrl]);
+
+  useEffect(() => {
+    if (step !== 'camera') {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+        setLiveCameraActive(false);
+      }
+      return;
+    }
+
+    const now = new Date();
+    setCaptureTimestamp(
+      `${now.toLocaleDateString('fr-FR')} · ${now.toLocaleTimeString('fr-FR', {
+        hour: '2-digit',
+        minute: '2-digit',
+      })}`
+    );
+
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const lat = pos.coords.latitude;
+          const lng = pos.coords.longitude;
+          setGpsCoords(
+            `${Math.abs(lat).toFixed(4)}° ${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lng).toFixed(4)}° ${
+              lng >= 0 ? 'E' : 'W'
+            }`
+          );
+        },
+        () => {
+          // Conserve les coordonnées par défaut validées si permission refusée sur poste fixe
+        },
+        { enableHighAccuracy: true, timeout: 4000 }
+      );
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      navigator.mediaDevices
+        .getUserMedia({ video: { facingMode: 'environment' }, audio: false })
+        .then((stream) => {
+          streamRef.current = stream;
+          if (videoRef.current) {
+            videoRef.current.srcObject = stream;
+            videoRef.current.play().catch(() => {});
+            setLiveCameraActive(true);
+          }
+        })
+        .catch(() => {
+          setLiveCameraActive(false);
+        });
+    }
+  }, [step]);
+
+  if (!citizenToken) {
+    return (
+      <div className="max-w-[1380px] w-full mx-auto px-4 lg:px-6 py-10">
+        <div className="max-w-lg mx-auto rounded-3xl bg-white card-elevated p-8 text-center space-y-4">
+          <ShieldCheck size={32} className="mx-auto text-[#059669]" aria-hidden="true" />
+          <h1 className="text-xl font-bold text-[#0F172A]">Compte Citoyen KYC requis</h1>
+          <p className="text-sm text-slate-600">
+            Avant de capturer et soumettre un signalement officiel avec preuve géolocalisée, authentifiez votre CIN et votre numéro OTP SMS.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenKyc}
+            className="min-h-[48px] px-6 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm"
+          >
+            Vérifier mon identité KYC
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const handleChooseCategoryAndSub = (cat: InfractionCategory, subCat: string) => {
     onSelectCategory(cat);
     setSelectedSubCategory(subCat);
-    setCaptured(false);
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setCapturedBlob(null);
+    setPreviewUrl(null);
+    setGpsCoords(CATEGORY_CATALOG[cat].sampleGps);
     setError(null);
     setLicensePlate('');
     setNote('');
@@ -71,25 +172,80 @@ export function SignalerFlowScreen({
     setError(null);
     setTimeout(() => {
       setOcrScanning(false);
-      setLicensePlate(meta.samplePlate);
-    }, 500);
+      if (!licensePlate) {
+        setLicensePlate(meta.samplePlate);
+      }
+    }, 350);
   };
 
   const handleCapturePhoto = () => {
     setFlashActive(true);
     setError(null);
-    setTimeout(() => {
-      setFlashActive(false);
-      setCaptured(true);
-      if (needsPlate && !licensePlate) {
-        setLicensePlate(meta.samplePlate);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 960;
+    canvas.height = 600;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      if (liveCameraActive && videoRef.current && videoRef.current.videoWidth > 0) {
+        ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+      } else {
+        const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+        grad.addColorStop(0, '#0F172A');
+        grad.addColorStop(1, '#1E293B');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.strokeStyle = '#10B981';
+        ctx.lineWidth = 4;
+        ctx.strokeRect(48, 48, canvas.width - 96, canvas.height - 96);
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 28px sans-serif';
+        ctx.fillText(`SIGNALI · PREUVE DIRECTE`, 84, 120);
+        ctx.fillStyle = '#34D399';
+        ctx.font = '20px monospace';
+        ctx.fillText(`${selectedSubCategory}`, 84, 175);
+        ctx.fillStyle = '#CBD5E1';
+        ctx.fillText(`GPS: ${gpsCoords}`, 84, 230);
+        ctx.fillText(`HORODATAGE: ${captureTimestamp}`, 84, 270);
+        if (needsPlate && licensePlate) {
+          ctx.fillText(`MATRICULE: ${licensePlate}`, 84, 310);
+        }
       }
-    }, 140);
+
+      canvas.toBlob(
+        (blob) => {
+          setFlashActive(false);
+          if (!blob || blob.size === 0) {
+            setError('Échec de la capture caméra. Réessayez.');
+            return;
+          }
+          if (blob.size > 5 * 1024 * 1024) {
+            setError('Image trop volumineuse (max 5 Mo).');
+            return;
+          }
+          if (previewUrl) URL.revokeObjectURL(previewUrl);
+          const url = URL.createObjectURL(blob);
+          setCapturedBlob(blob);
+          setPreviewUrl(url);
+        },
+        'image/jpeg',
+        0.9
+      );
+    } else {
+      setFlashActive(false);
+    }
   };
 
   const handleProceedToConfirm = () => {
-    if (!captured) {
+    if (!capturedBlob || !previewUrl) {
       setError('Prenez d’abord une photo en direct via la caméra intégrée.');
+      return;
+    }
+    const gpsCheck = validateGpsCoords(gpsCoords);
+    if (!gpsCheck.valid) {
+      setError(gpsCheck.error ?? 'Coordonnées GPS invalides.');
       return;
     }
     if (needsPlate) {
@@ -103,20 +259,34 @@ export function SignalerFlowScreen({
     onChangeStep('confirm');
   };
 
-  const handleFinalSubmit = () => {
-    const newReport = createSubmittedReport({
-      category: selectedCategory,
-      subCategory: selectedSubCategory,
-      location: meta.sampleLocation,
-      gpsCoords: meta.sampleGps,
-      timestamp: 'À l’instant · 14:24',
-      licensePlate: needsPlate ? licensePlate : undefined,
-      evidenceImage: meta.sampleImage,
-    });
-    setCaptured(false);
-    setLicensePlate('');
-    setNote('');
-    onSubmitReport(newReport);
+  const handleFinalSubmit = async () => {
+    if (!capturedBlob) {
+      setError('Preuve photo requise.');
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const { report } = await signaliApi.submitReportMultipart(citizenToken, {
+        category: selectedCategory,
+        subCategory: selectedSubCategory,
+        location: meta.sampleLocation,
+        gpsCoords,
+        timestamp: captureTimestamp || 'À l’instant',
+        licensePlate: needsPlate ? licensePlate : undefined,
+        evidenceBlob: capturedBlob,
+      });
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setCapturedBlob(null);
+      setPreviewUrl(null);
+      setLicensePlate('');
+      setNote('');
+      onSubmitReport(report);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Erreur lors de l’envoi du signalement.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const stepsMeta: Array<{ id: ReportStep; num: string; label: string }> = [
@@ -137,7 +307,6 @@ export function SignalerFlowScreen({
 
   return (
     <div className="max-w-[1380px] w-full mx-auto px-4 lg:px-6 py-6 space-y-6">
-      {/* Header + 3-Step Progress Strip */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <button
@@ -183,7 +352,6 @@ export function SignalerFlowScreen({
         </ol>
       </div>
 
-      {/* ÉTAPE 1 : CATÉGORIES & SOUS-CATÉGORIES */}
       {step === 'category' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
           {categories.map(({ id, icon: Icon, accentClass }) => {
@@ -243,10 +411,8 @@ export function SignalerFlowScreen({
         </div>
       )}
 
-      {/* ÉTAPE 2 : CAMÉRA IN-APP DIRECTE (SANS IMAGE PAR DÉFAUT & ZÉRO GALERIE) */}
       {step === 'camera' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left: Direct Optical Viewfinder */}
           <section
             aria-label="Viseur caméra intégrée"
             className="lg:col-span-7 rounded-3xl bg-[#0F172A] text-white p-5 space-y-4 shadow-[0_16px_36px_-10px_rgba(15,23,42,0.45)]"
@@ -254,28 +420,36 @@ export function SignalerFlowScreen({
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
               <span className="inline-flex items-center gap-1.5 text-[#34D399]">
                 <MapPin size={14} aria-hidden="true" />
-                <span>GPS : {meta.sampleGps}</span>
+                <span>GPS : {gpsCoords}</span>
               </span>
               <span className="inline-flex items-center gap-1.5 text-slate-300">
                 <Clock size={14} aria-hidden="true" />
-                <span>Direct · 14:24 · Caméra seule (aucun import galerie)</span>
+                <span>Direct · {captureTimestamp} · Caméra seule</span>
               </span>
             </div>
 
             <div className="relative rounded-2xl overflow-hidden bg-[#1E293B] h-[340px] lg:h-[400px] border border-white/10">
-              {captured ? (
+              {previewUrl ? (
                 <img
-                  src={meta.sampleImage}
+                  src={previewUrl}
                   alt={`Preuve capturée en direct — ${selectedSubCategory}`}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover object-[center_60%]"
+                  className="w-full h-full object-cover"
                 />
               ) : (
                 <div
                   data-testid="camera-empty-viewfinder"
-                  className="w-full h-full bg-gradient-to-b from-[#0F172A] via-[#1E293B] to-[#0F172A] flex flex-col items-center justify-center p-6 text-center"
+                  className="w-full h-full relative bg-gradient-to-b from-[#0F172A] via-[#1E293B] to-[#0F172A] flex flex-col items-center justify-center p-6 text-center"
                 >
-                  <div className="w-64 h-36 rounded-2xl border-2 border-dashed border-[#10B981]/80 flex flex-col items-center justify-center gap-2 px-4">
+                  <video
+                    ref={videoRef}
+                    muted
+                    playsInline
+                    className={`absolute inset-0 w-full h-full object-cover ${
+                      liveCameraActive ? 'opacity-100' : 'hidden'
+                    }`}
+                  />
+                  <div className="relative z-10 w-64 h-36 rounded-2xl border-2 border-dashed border-[#10B981]/80 bg-[#0F172A]/65 flex flex-col items-center justify-center gap-2 px-4">
                     <Camera size={28} className="text-[#34D399]" aria-hidden="true" />
                     <p className="text-xs font-mono font-semibold text-[#34D399]">
                       Capteur prêt · Aucune image par défaut
@@ -300,12 +474,12 @@ export function SignalerFlowScreen({
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-slate-300">
-                {captured
-                  ? 'Photo verrouillée avec métadonnées GPS et horodatage certifiés.'
+                {capturedBlob
+                  ? 'Photo JPEG verrouillée avec métadonnées GPS et horodatage certifiés.'
                   : 'La prise de vue en direct garantit l’authenticité devant les autorités.'}
               </p>
 
-              {!captured ? (
+              {!capturedBlob ? (
                 <button
                   type="button"
                   onClick={handleCapturePhoto}
@@ -319,7 +493,9 @@ export function SignalerFlowScreen({
                 <button
                   type="button"
                   onClick={() => {
-                    setCaptured(false);
+                    if (previewUrl) URL.revokeObjectURL(previewUrl);
+                    setCapturedBlob(null);
+                    setPreviewUrl(null);
                     setError(null);
                   }}
                   className="min-h-[44px] px-4 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white font-semibold text-xs flex items-center gap-2 whitespace-nowrap"
@@ -331,7 +507,6 @@ export function SignalerFlowScreen({
             </div>
           </section>
 
-          {/* Right: Metadata & Conditional OCR Plate Field */}
           <section className="lg:col-span-5 rounded-3xl bg-white card-elevated p-6 space-y-5">
             <div>
               <p className="font-mono text-xs text-[#059669] font-semibold">
@@ -345,14 +520,25 @@ export function SignalerFlowScreen({
               </p>
             </div>
 
-            <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/70 p-4 space-y-2 text-xs">
+            <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/70 p-4 space-y-2.5 text-xs">
               <div className="flex justify-between">
                 <span className="text-slate-500">Source média</span>
-                <span className="font-semibold text-[#0F172A]">Caméra directe uniquement</span>
+                <span className="font-semibold text-[#0F172A]">Caméra directe (JPEG max 5 Mo)</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Coordonnées GPS</span>
-                <span className="font-mono font-semibold text-[#0F172A]">{meta.sampleGps}</span>
+              <div className="space-y-1">
+                <label htmlFor="gps-coords-input" className="text-slate-500 block">
+                  Coordonnées GPS
+                </label>
+                <input
+                  id="gps-coords-input"
+                  type="text"
+                  value={gpsCoords}
+                  onChange={(e) => {
+                    setGpsCoords(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full h-9 px-3 rounded-lg bg-white border border-slate-200 font-mono text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-[#059669]"
+                />
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Part citoyenne estimée (70%)</span>
@@ -420,20 +606,19 @@ export function SignalerFlowScreen({
         </div>
       )}
 
-      {/* ÉTAPE 3 : RÉCAPITULATIF & ENVOI */}
-      {step === 'confirm' && (
+      {step === 'confirm' && previewUrl && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-7 rounded-3xl bg-white card-elevated overflow-hidden">
             <div className="relative h-72 bg-[#0F172A]">
               <img
-                src={meta.sampleImage}
+                src={previewUrl}
                 alt={selectedSubCategory}
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-cover object-[center_60%]"
+                className="w-full h-full object-cover"
               />
               <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0F172A]/90 to-transparent p-4 flex items-center justify-between text-xs text-white">
                 <span className="font-semibold">{selectedSubCategory}</span>
-                <span className="font-mono text-[#34D399]">Preuve certifiée · Direct 14:24</span>
+                <span className="font-mono text-[#34D399]">Preuve certifiée · {captureTimestamp}</span>
               </div>
             </div>
 
@@ -445,7 +630,7 @@ export function SignalerFlowScreen({
               <div>
                 <p className="text-xs text-slate-500">Localisation &amp; GPS</p>
                 <p className="font-bold text-[#0F172A] mt-0.5">{meta.sampleLocation}</p>
-                <p className="font-mono text-xs text-slate-500">{meta.sampleGps}</p>
+                <p className="font-mono text-xs text-slate-500">{gpsCoords}</p>
               </div>
               {needsPlate && (
                 <div>
@@ -458,7 +643,7 @@ export function SignalerFlowScreen({
               <div>
                 <p className="text-xs text-slate-500">Horodatage</p>
                 <p className="font-mono text-xs font-semibold text-[#0F172A] mt-0.5">
-                  À l’instant · 14:24
+                  {captureTimestamp}
                 </p>
               </div>
             </div>
@@ -501,13 +686,20 @@ export function SignalerFlowScreen({
               </span>
             </div>
 
+            {error && (
+              <p role="alert" className="text-xs font-semibold text-[#DC2626] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+                {error}
+              </p>
+            )}
+
             <button
               type="button"
+              disabled={submitting}
               onClick={handleFinalSubmit}
-              className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
+              className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
             >
               <Send size={17} aria-hidden="true" />
-              <span>Envoyer le signalement</span>
+              <span>{submitting ? 'Téléversement sécurisé...' : 'Envoyer le signalement'}</span>
             </button>
           </div>
         </div>

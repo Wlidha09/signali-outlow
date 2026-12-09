@@ -47,6 +47,7 @@ class _SignaliRootShellState extends State<SignaliRootShell> {
   void initState() {
     super.initState();
     _store.addListener(_onStoreChange);
+    _store.refreshSession().catchError((_) {});
   }
 
   @override
@@ -71,6 +72,7 @@ class _SignaliRootShellState extends State<SignaliRootShell> {
       ReportFlowScreen(
         store: _store,
         onSubmitted: () => setState(() => _index = 0),
+        onOpenKyc: () => setState(() => _index = 3),
       ),
       AuthorityValidationScreen(store: _store),
       KycAuthScreen(

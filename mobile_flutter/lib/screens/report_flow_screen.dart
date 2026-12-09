@@ -10,11 +10,13 @@ import '../services/signali_api_service.dart';
 class ReportFlowScreen extends StatefulWidget {
   final SignaliStore store;
   final VoidCallback onSubmitted;
+  final VoidCallback onOpenKyc;
 
   const ReportFlowScreen({
     super.key,
     required this.store,
     required this.onSubmitted,
+    required this.onOpenKyc,
   });
 
   @override
@@ -29,9 +31,10 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
   CameraController? _cameraController;
   bool _cameraReady = false;
   XFile? _capturedFile; // Toujours null au départ : zéro photo par défaut, zéro galerie
-  String _gpsCoords = 'Acquisition GPS en cours...';
+  String _gpsCoords = '';
   String _timestamp = '';
   bool _ocrBusy = false;
+  bool _submitting = false;
   final TextEditingController _plateController = TextEditingController();
   String? _error;
 
@@ -42,34 +45,44 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
     super.dispose();
   }
 
-  Future<void> _openDirectCamera(InfractionCategory cat, String sub) async {
-    setState(() {
-      _category = cat;
-      _subCategory = sub;
-      _capturedFile = null;
-      _plateController.clear();
-      _error = null;
-      _step = 1;
-      _timestamp = DateTime.now().toIso8601String().substring(0, 16).replaceFirst('T', ' · ');
-    });
-
-    await [Permission.camera, Permission.locationWhenInUse].request();
-
+  Future<void> _acquireGps() async {
     try {
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
       );
       if (mounted) {
         setState(() {
+          final latDir = pos.latitude >= 0 ? 'N' : 'S';
+          final lngDir = pos.longitude >= 0 ? 'E' : 'W';
           _gpsCoords =
-              '${pos.latitude.toStringAsFixed(4)}° N, ${pos.longitude.toStringAsFixed(4)}° E';
+              '${pos.latitude.abs().toStringAsFixed(4)}° $latDir, ${pos.longitude.abs().toStringAsFixed(4)}° $lngDir';
+          _error = null;
         });
       }
     } catch (_) {
       if (mounted) {
-        setState(() => _gpsCoords = '36.7992° N, 10.1802° E');
+        setState(() {
+          _gpsCoords = '';
+          _error = 'Localisation GPS indisponible. Activez le GPS puis appuyez sur Actualiser GPS.';
+        });
       }
     }
+  }
+
+  Future<void> _openDirectCamera(InfractionCategory cat, String sub) async {
+    setState(() {
+      _category = cat;
+      _subCategory = sub;
+      _capturedFile = null;
+      _plateController.clear();
+      _gpsCoords = '';
+      _error = null;
+      _step = 1;
+      _timestamp = DateTime.now().toIso8601String().substring(0, 16).replaceFirst('T', ' · ');
+    });
+
+    await [Permission.camera, Permission.locationWhenInUse].request();
+    await _acquireGps();
 
     try {
       final cameras = await availableCameras();
@@ -82,12 +95,17 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
         );
         await _cameraController!.initialize();
         if (mounted) setState(() => _cameraReady = true);
+      } else if (mounted) {
+        setState(() {
+          _cameraReady = false;
+          _error = 'Aucune caméra détectée sur cet appareil.';
+        });
       }
     } catch (_) {
       if (mounted) {
         setState(() {
           _cameraReady = false;
-          _error = 'Caméra matérielle indisponible sur cet émulateur.';
+          _error = 'Caméra matérielle indisponible.';
         });
       }
     }
@@ -102,6 +120,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       final file = await _cameraController!.takePicture();
       setState(() {
         _capturedFile = file;
+        _timestamp = DateTime.now().toIso8601String().substring(0, 16).replaceFirst('T', ' · ');
         _error = null;
       });
       if (_category == InfractionCategory.circulation) {
@@ -121,7 +140,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       final match = RegExp(r'\d{1,3}\s?(?:TUN|RS|NT)\s?\d{1,4}', caseSensitive: false)
           .firstMatch(recognized.text);
       if (match != null && mounted) {
-        _plateController.text = match.group(0)!.toUpperCase();
+        _plateController.text = SignaliValidators.normalizePlate(match.group(0)!);
       }
     } catch (_) {
       // Saisie manuelle possible si plaque peu lisible
@@ -137,32 +156,86 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       setState(() => _error = 'Une photo prise en direct par la caméra est obligatoire.');
       return;
     }
+    if (!SignaliValidators.isValidGps(_gpsCoords)) {
+      setState(() => _error = 'Coordonnées GPS valides obligatoires.');
+      return;
+    }
     if (spec.requiresPlate && !SignaliValidators.isValidPlate(_plateController.text)) {
       setState(() => _error = 'Matricule invalide (ex. 123 TUN 4567).');
       return;
     }
 
-    final split = FineDistribution.compute(spec.defaultFineTnd);
-    final report = CitizenReport(
-      id: 'SIG-${DateTime.now().millisecondsSinceEpoch % 900000 + 100000}',
-      category: _category,
-      subCategory: _subCategory,
-      location: 'Position GPS certifiée',
-      gpsCoords: _gpsCoords,
-      timestamp: _timestamp,
-      licensePlate: spec.requiresPlate ? _plateController.text.trim().toUpperCase() : null,
-      status: ReportStatus.enAttente,
-      totalFineTnd: split.totalFineTnd,
-      citizenRewardTnd: split.citizenShareTnd,
-      localEvidencePath: _capturedFile!.path,
-    );
-
-    await widget.store.addReport(report);
-    widget.onSubmitted();
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      await widget.store.submitNewReport(
+        category: _category,
+        subCategory: _subCategory,
+        location: 'Position GPS certifiée',
+        gpsCoords: _gpsCoords,
+        timestamp: _timestamp,
+        localEvidencePath: _capturedFile!.path,
+        licensePlate: spec.requiresPlate ? _plateController.text : null,
+      );
+      if (!mounted) return;
+      setState(() => _submitting = false);
+      widget.onSubmitted();
+    } on SignaliApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _error = e.message;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.store.user == null || widget.store.citizenToken == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Container(
+            padding: const EdgeInsets.all(24),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.verified_user_outlined, size: 36, color: Color(0xFF059669)),
+                const SizedBox(height: 12),
+                const Text(
+                  'Vérification KYC requise',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Authentifiez votre CIN tunisien et votre numéro mobile avant de transmettre un signalement certifié.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13, color: Color(0xFF475569)),
+                ),
+                const SizedBox(height: 16),
+                ElevatedButton(
+                  onPressed: widget.onOpenKyc,
+                  style: ElevatedButton.styleFrom(
+                    minimumSize: const Size.fromHeight(48),
+                    backgroundColor: const Color(0xFF059669),
+                    foregroundColor: Colors.white,
+                  ),
+                  child: const Text('Activer mon compte KYC'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final spec = kSignaliCategories[_category]!;
 
     if (_step == 0) {
@@ -261,7 +334,6 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
               ],
             ),
             const SizedBox(height: 8),
-            // Viseur caméra directe uniquement (zéro image par défaut, zéro bouton galerie)
             Container(
               height: 300,
               decoration: BoxDecoration(
@@ -282,11 +354,23 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                         ),
             ),
             const SizedBox(height: 10),
-            Text(
-              'GPS : $_gpsCoords · $_timestamp',
-              style: const TextStyle(fontSize: 12, color: Color(0xFF475569)),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _gpsCoords.isEmpty
+                        ? 'GPS : en attente de position...'
+                        : 'GPS : $_gpsCoords · $_timestamp',
+                    style: const TextStyle(fontSize: 12, color: Color(0xFF475569)),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _acquireGps,
+                  child: const Text('Actualiser GPS', style: TextStyle(fontSize: 12)),
+                ),
+              ],
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             ElevatedButton.icon(
               onPressed: _capturedFile == null
                   ? _captureDirectPhoto
@@ -325,6 +409,10 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                   setState(() => _error = 'Prenez d’abord une photo directe avec la caméra.');
                   return;
                 }
+                if (!SignaliValidators.isValidGps(_gpsCoords)) {
+                  setState(() => _error = 'Position GPS valide obligatoire.');
+                  return;
+                }
                 if (spec.requiresPlate && !SignaliValidators.isValidPlate(_plateController.text)) {
                   setState(() => _error = 'Matricule requis (ex. 123 TUN 4567).');
                   return;
@@ -355,7 +443,8 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
           Text(_subCategory, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
           const SizedBox(height: 6),
           Text('${spec.label} · $_gpsCoords'),
-          if (spec.requiresPlate) Text('Matricule : ${_plateController.text.toUpperCase()}'),
+          if (spec.requiresPlate)
+            Text('Matricule : ${SignaliValidators.normalizePlate(_plateController.text)}'),
           const SizedBox(height: 16),
           Container(
             padding: const EdgeInsets.all(16),
@@ -378,15 +467,19 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
               ],
             ),
           ),
+          if (_error != null) ...[
+            const SizedBox(height: 12),
+            Text(_error!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12)),
+          ],
           const Spacer(),
           ElevatedButton(
-            onPressed: _submitFinalReport,
+            onPressed: _submitting ? null : _submitFinalReport,
             style: ElevatedButton.styleFrom(
               minimumSize: const Size.fromHeight(48),
               backgroundColor: const Color(0xFF059669),
               foregroundColor: Colors.white,
             ),
-            child: const Text('Soumettre aux autorités'),
+            child: Text(_submitting ? 'Envoi sécurisé en cours...' : 'Soumettre aux autorités'),
           ),
         ],
       ),

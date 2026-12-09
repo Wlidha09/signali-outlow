@@ -316,3 +316,22 @@ export function applyWithdrawalTransaction(
 
   return { newBalanceTnd, record };
 }
+
+export function validateGpsCoords(raw: string): { valid: boolean; error?: string } {
+  const trimmed = raw.trim();
+  const match = trimmed.match(
+    /^(-?\d{1,2}(?:\.\d{1,7})?)\s*°?\s*([NS])?\s*,\s*(-?\d{1,3}(?:\.\d{1,7})?)\s*°?\s*([EW])?$/i
+  );
+  if (!match) {
+    return { valid: false, error: 'Format de coordonnées GPS invalide.' };
+  }
+  let lat = Number.parseFloat(match[1]);
+  let lng = Number.parseFloat(match[3]);
+  if (match[2]?.toUpperCase() === 'S' && lat > 0) lat = -lat;
+  if (match[4]?.toUpperCase() === 'W' && lng > 0) lng = -lng;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return { valid: false, error: 'Coordonnées GPS hors limites.' };
+  }
+  return { valid: true };
+}
+

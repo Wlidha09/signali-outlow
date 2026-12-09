@@ -20,14 +20,37 @@ class HomeWalletScreen extends StatefulWidget {
 
 class _HomeWalletScreenState extends State<HomeWalletScreen> {
   ReportStatus? _filter;
+  bool _refreshing = false;
+  String? _networkError;
+
+  Future<void> _refresh() async {
+    setState(() {
+      _refreshing = true;
+      _networkError = null;
+    });
+    try {
+      await widget.store.refreshSession();
+    } on SignaliApiException catch (e) {
+      if (mounted) setState(() => _networkError = e.message);
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
 
   Future<void> _openWithdrawDialog() async {
+    final user = widget.store.user;
+    if (user == null) {
+      widget.onOpenKyc();
+      return;
+    }
+
     final amountController = TextEditingController(
       text: widget.store.balanceTnd >= 10 ? widget.store.balanceTnd.toStringAsFixed(2) : '10.00',
     );
-    var channel = widget.store.user.payoutChannel;
-    final destController = TextEditingController(text: widget.store.user.payoutDestination);
+    var channel = user.payoutChannel;
+    final destController = TextEditingController(text: user.payoutDestination);
     String? dialogError;
+    var submitting = false;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -70,9 +93,7 @@ class _HomeWalletScreenState extends State<HomeWalletScreen> {
                     onSelectionChanged: (s) {
                       setModalState(() {
                         channel = s.first;
-                        destController.text = channel == PayoutChannel.rib
-                            ? '08001234567890128841'
-                            : widget.store.user.phone;
+                        destController.text = channel == PayoutChannel.rib ? '' : user.phone;
                       });
                     },
                   ),
@@ -105,30 +126,48 @@ class _HomeWalletScreenState extends State<HomeWalletScreen> {
                   ],
                   const SizedBox(height: 16),
                   ElevatedButton(
-                    onPressed: () async {
-                      final amount = double.tryParse(amountController.text.replaceAll(',', '.')) ?? 0;
-                      final dest = destController.text.trim();
-                      if (amount < 10 || amount > widget.store.balanceTnd) {
-                        setModalState(() => dialogError = 'Montant invalide ou solde insuffisant.');
-                        return;
-                      }
-                      if (!SignaliValidators.isValidPayoutDestination(channel, dest)) {
-                        setModalState(() => dialogError = 'Destination invalide pour ce canal.');
-                        return;
-                      }
-                      await widget.store.requestPayout(
-                        amountTnd: amount,
-                        channel: channel,
-                        destination: dest,
-                      );
-                      if (ctx.mounted) Navigator.pop(ctx);
-                    },
+                    onPressed: submitting
+                        ? null
+                        : () async {
+                            final amount =
+                                double.tryParse(amountController.text.replaceAll(',', '.')) ?? 0;
+                            final dest = destController.text.replaceAll(RegExp(r'\s+'), '');
+                            if (amount < 10 || amount > widget.store.balanceTnd) {
+                              setModalState(
+                                () => dialogError = 'Montant invalide ou solde insuffisant.',
+                              );
+                              return;
+                            }
+                            if (!SignaliValidators.isValidPayoutDestination(channel, dest)) {
+                              setModalState(
+                                () => dialogError = 'Destination invalide pour ce canal.',
+                              );
+                              return;
+                            }
+                            setModalState(() {
+                              submitting = true;
+                              dialogError = null;
+                            });
+                            try {
+                              await widget.store.requestPayout(
+                                amountTnd: amount,
+                                channel: channel,
+                                destination: dest,
+                              );
+                              if (ctx.mounted) Navigator.pop(ctx);
+                            } on SignaliApiException catch (e) {
+                              setModalState(() {
+                                submitting = false;
+                                dialogError = e.message;
+                              });
+                            }
+                          },
                     style: ElevatedButton.styleFrom(
                       minimumSize: const Size.fromHeight(48),
                       backgroundColor: const Color(0xFF059669),
                       foregroundColor: Colors.white,
                     ),
-                    child: const Text('Confirmer le retrait'),
+                    child: Text(submitting ? 'Traitement...' : 'Confirmer le retrait'),
                   ),
                 ],
               ),
@@ -178,242 +217,304 @@ class _HomeWalletScreenState extends State<HomeWalletScreen> {
         ? widget.store.reports
         : widget.store.reports.where((r) => r.status == _filter).toList();
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Carte Wallet Citoyen (Bleu Ardoise Nuit)
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: const Color(0xFF0F172A),
-              borderRadius: BorderRadius.circular(24),
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_networkError != null) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: const Color(0xFFFECACA)),
+                ),
+                child: Text(
+                  _networkError!,
+                  style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+
+            Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0F172A),
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        user == null
+                            ? 'Compte non vérifié (KYC requis)'
+                            : '${SignaliValidators.channelLabel(user.payoutChannel)} actif · CIN •••• ${user.cin.substring(4)}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: user == null ? const Color(0xFFFBBF24) : const Color(0xFF34D399),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      GestureDetector(
+                        onTap: widget.onOpenKyc,
+                        child: Text(
+                          user == null ? 'Vérifier KYC' : 'Trust ${user.trustScore}/100',
+                          style: const TextStyle(fontSize: 12, color: Colors.white, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Solde Retirable (70% des amendes validées)',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${widget.store.balanceTnd.toStringAsFixed(2)} TND',
+                    style: const TextStyle(
+                      fontSize: 34,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: user == null ? widget.onOpenKyc : widget.onStartReport,
+                          icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                          label: Text(user == null ? 'Activer KYC' : 'Signaler'),
+                          style: ElevatedButton.styleFrom(
+                            minimumSize: const Size.fromHeight(48),
+                            backgroundColor: const Color(0xFF059669),
+                            foregroundColor: Colors.white,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: user == null ? null : _openWithdrawDialog,
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size.fromHeight(48),
+                            foregroundColor: Colors.white,
+                            side: const BorderSide(color: Color(0xFF475569)),
+                          ),
+                          child: const Text('Retirer'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+
+            const SizedBox(height: 20),
+
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
+                const Text(
+                  'Mes signalements',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+                ),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text(
-                      '${SignaliValidators.channelLabel(user.payoutChannel)} actif · CIN •••• ${user.cin.substring(4)}',
-                      style: const TextStyle(fontSize: 12, color: Color(0xFF34D399), fontWeight: FontWeight.w600),
+                      '${filteredReports.length} dossier(s)',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
                     ),
-                    GestureDetector(
-                      onTap: widget.onOpenKyc,
-                      child: Text(
-                        'Trust ${user.trustScore}/100',
-                        style: const TextStyle(fontSize: 12, color: Colors.white, fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  'Solde Retirable (70% des amendes validées)',
-                  style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '${widget.store.balanceTnd.toStringAsFixed(2)} TND',
-                  style: const TextStyle(
-                    fontSize: 34,
-                    fontWeight: FontWeight.w800,
-                    color: Colors.white,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: widget.onStartReport,
-                        icon: const Icon(Icons.camera_alt_outlined, size: 18),
-                        label: const Text('Signaler'),
-                        style: ElevatedButton.styleFrom(
-                          minimumSize: const Size.fromHeight(48),
-                          backgroundColor: const Color(0xFF059669),
-                          foregroundColor: Colors.white,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: _openWithdrawDialog,
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size.fromHeight(48),
-                          foregroundColor: Colors.white,
-                          side: const BorderSide(color: Color(0xFF475569)),
-                        ),
-                        child: const Text('Retirer'),
-                      ),
+                    IconButton(
+                      onPressed: _refreshing ? null : _refresh,
+                      icon: const Icon(Icons.refresh, size: 18),
+                      tooltip: 'Actualiser',
                     ),
                   ],
                 ),
               ],
             ),
-          ),
-
-          const SizedBox(height: 20),
-
-          // Signalements + filtres
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Mes signalements',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
-              ),
-              Text(
-                '${filteredReports.length} dossier(s)',
-                style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            children: [
-              ChoiceChip(
-                label: const Text('Tous'),
-                selected: _filter == null,
-                onSelected: (_) => setState(() => _filter = null),
-              ),
-              ChoiceChip(
-                label: const Text('En attente'),
-                selected: _filter == ReportStatus.enAttente,
-                onSelected: (_) => setState(() => _filter = ReportStatus.enAttente),
-              ),
-              ChoiceChip(
-                label: const Text('Validés'),
-                selected: _filter == ReportStatus.valide,
-                onSelected: (_) => setState(() => _filter = ReportStatus.valide),
-              ),
-              ChoiceChip(
-                label: const Text('Rejetés'),
-                selected: _filter == ReportStatus.rejete,
-                onSelected: (_) => setState(() => _filter = ReportStatus.rejete),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          ...filteredReports.map(
-            (report) => Container(
-              margin: const EdgeInsets.only(bottom: 10),
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(color: const Color(0xFFE2E8F0)),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          report.subCategory,
-                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                ChoiceChip(
+                  label: const Text('Tous'),
+                  selected: _filter == null,
+                  onSelected: (_) => setState(() => _filter = null),
+                ),
+                ChoiceChip(
+                  label: const Text('En attente'),
+                  selected: _filter == ReportStatus.enAttente,
+                  onSelected: (_) => setState(() => _filter = ReportStatus.enAttente),
+                ),
+                ChoiceChip(
+                  label: const Text('Validés'),
+                  selected: _filter == ReportStatus.valide,
+                  onSelected: (_) => setState(() => _filter = ReportStatus.valide),
+                ),
+                ChoiceChip(
+                  label: const Text('Rejetés'),
+                  selected: _filter == ReportStatus.rejete,
+                  onSelected: (_) => setState(() => _filter = ReportStatus.rejete),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            if (filteredReports.isEmpty)
+              Container(
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: const Text(
+                  'Aucun signalement enregistré pour le moment.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+                ),
+              )
+            else
+              ...filteredReports.map(
+                (report) => Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              report.subCategory,
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${report.id} · ${report.location} · ${report.timestamp}',
+                              style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                            ),
+                            if (report.licensePlate != null) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                report.licensePlate!,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12,
+                                  color: Color(0xFF0F172A),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '${report.id} · ${report.location} · ${report.timestamp}',
-                          style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
-                        ),
-                        if (report.licensePlate != null) ...[
+                      ),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          _statusChip(report.status),
                           const SizedBox(height: 4),
                           Text(
-                            report.licensePlate!,
-                            style: const TextStyle(
+                            report.status == ReportStatus.valide
+                                ? '+${report.citizenRewardTnd.toStringAsFixed(2)} TND'
+                                : report.status == ReportStatus.enAttente
+                                    ? '~${report.citizenRewardTnd.toStringAsFixed(2)} TND'
+                                    : '0.00 TND',
+                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+            const SizedBox(height: 16),
+
+            const Text(
+              'Historique des retraits',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
+            ),
+            const SizedBox(height: 10),
+            if (widget.store.withdrawals.isEmpty)
+              Container(
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: const Text(
+                  'Aucun retrait effectué.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+                ),
+              )
+            else
+              ...widget.store.withdrawals.map(
+                (w) => Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            w.destination,
+                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                          ),
+                          Text(
+                            '${w.dateLabel} · ${w.reference}',
+                            style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                          ),
+                        ],
+                      ),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            '-${w.amountTnd.toStringAsFixed(2)} TND',
+                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                          ),
+                          Text(
+                            w.status == WithdrawalStatus.complete ? 'Versé' : 'En cours',
+                            style: TextStyle(
+                              fontSize: 11,
                               fontWeight: FontWeight.w700,
-                              fontSize: 12,
-                              color: Color(0xFF0F172A),
+                              color: w.status == WithdrawalStatus.complete
+                                  ? const Color(0xFF059669)
+                                  : const Color(0xFFB45309),
                             ),
                           ),
                         ],
-                      ],
-                    ),
-                  ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      _statusChip(report.status),
-                      const SizedBox(height: 4),
-                      Text(
-                        report.status == ReportStatus.valide
-                            ? '+${report.citizenRewardTnd.toStringAsFixed(2)} TND'
-                            : report.status == ReportStatus.enAttente
-                                ? '~${report.citizenRewardTnd.toStringAsFixed(2)} TND'
-                                : '0.00 TND',
-                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
                       ),
                     ],
                   ),
-                ],
+                ),
               ),
-            ),
-          ),
-
-          const SizedBox(height: 16),
-
-          // Historique des retraits
-          const Text(
-            'Historique des retraits',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
-          ),
-          const SizedBox(height: 10),
-          ...widget.store.withdrawals.map(
-            (w) => Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(color: const Color(0xFFE2E8F0)),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        w.destination,
-                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-                      ),
-                      Text(
-                        '${w.dateLabel} · ${w.reference}',
-                        style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
-                      ),
-                    ],
-                  ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Text(
-                        '-${w.amountTnd.toStringAsFixed(2)} TND',
-                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
-                      ),
-                      Text(
-                        w.status == WithdrawalStatus.complete ? 'Versé' : 'En cours',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: w.status == WithdrawalStatus.complete
-                              ? const Color(0xFF059669)
-                              : const Color(0xFFB45309),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

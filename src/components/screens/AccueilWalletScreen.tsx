@@ -22,7 +22,7 @@ import type {
 import { calculateFineDistribution, formatTnd } from '../../utils/signaliLogic';
 
 interface AccueilWalletScreenProps {
-  user: CitizenUser;
+  user: CitizenUser | null;
   balanceTnd: number;
   reports: CitizenReport[];
   withdrawals: WithdrawalRecord[];
@@ -109,9 +109,7 @@ export function AccueilWalletScreen({
 
   return (
     <div className="max-w-[1380px] w-full mx-auto px-4 lg:px-6 py-6 space-y-6">
-      {/* Top 2-Column Hero Grid: Citizen Wallet + Transparency Calculator */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Citizen Wallet Card */}
         <section
           aria-label="Portefeuille citoyen"
           className="lg:col-span-7 rounded-3xl bg-gradient-to-br from-[#0F172A] via-[#1E293B] to-[#0F172A] text-white p-6 lg:p-7 flex flex-col justify-between shadow-[0_14px_34px_-10px_rgba(15,23,42,0.42)]"
@@ -121,9 +119,13 @@ export function AccueilWalletScreen({
               <div className="flex items-center gap-2 text-xs text-slate-300">
                 <span>Portefeuille Citoyen</span>
                 <span aria-hidden="true">·</span>
-                <span className="font-mono text-[#34D399] font-semibold">
-                  {user.payoutChannel} actif ({user.payoutDestination})
-                </span>
+                {user ? (
+                  <span className="font-mono text-[#34D399] font-semibold">
+                    {user.payoutChannel} actif ({user.payoutDestination})
+                  </span>
+                ) : (
+                  <span className="text-amber-300 font-semibold">Session KYC requise</span>
+                )}
               </div>
 
               <button
@@ -132,8 +134,14 @@ export function AccueilWalletScreen({
                 className="inline-flex items-center gap-1.5 text-xs font-bold text-[#34D399] hover:text-emerald-300 transition-colors"
               >
                 <ShieldCheck size={15} aria-hidden="true" />
-                <span className="tabular-nums">Trust Score {user.trustScore}/100</span>
-                <span className="text-slate-400">· CIN Vérifiée</span>
+                {user ? (
+                  <>
+                    <span className="tabular-nums">Trust Score {user.trustScore}/100</span>
+                    <span className="text-slate-400">· CIN Vérifiée</span>
+                  </>
+                ) : (
+                  <span>Activer mon compte KYC</span>
+                )}
               </button>
             </div>
 
@@ -158,34 +166,46 @@ export function AccueilWalletScreen({
 
             <div className="mt-4 w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
               <div
-                className="h-full bg-[#10B981] rounded-full"
-                style={{ width: `${user.trustScore}%` }}
+                className="h-full bg-[#10B981] rounded-full transition-all"
+                style={{ width: `${user?.trustScore ?? 0}%` }}
               />
             </div>
           </div>
 
           <div className="mt-6 flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={onStartReport}
-              className="min-h-[48px] px-5 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/30 transition-colors whitespace-nowrap"
-            >
-              <Camera size={18} aria-hidden="true" />
-              <span>Signaler une infraction</span>
-            </button>
+            {user ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onStartReport}
+                  className="min-h-[48px] px-5 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/30 transition-colors whitespace-nowrap"
+                >
+                  <Camera size={18} aria-hidden="true" />
+                  <span>Signaler une infraction</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={onOpenWallet}
-              className="min-h-[48px] px-5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-            >
-              <span>Demander un retrait</span>
-              <ArrowUpRight size={17} aria-hidden="true" />
-            </button>
+                <button
+                  type="button"
+                  onClick={onOpenWallet}
+                  className="min-h-[48px] px-5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                >
+                  <span>Demander un retrait</span>
+                  <ArrowUpRight size={17} aria-hidden="true" />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenKyc}
+                className="min-h-[48px] px-5 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/30 transition-colors whitespace-nowrap"
+              >
+                <ShieldCheck size={18} aria-hidden="true" />
+                <span>Se connecter / Vérifier mon KYC</span>
+              </button>
+            )}
           </div>
         </section>
 
-        {/* Financial Distribution Transparency Card */}
         <section
           aria-label="Répartition transparente des amendes"
           className="lg:col-span-5 rounded-3xl bg-white card-elevated p-6 flex flex-col justify-between gap-4"
@@ -251,7 +271,10 @@ export function AccueilWalletScreen({
 
           <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
             <span className="text-slate-600">
-              Identité : <strong className="text-[#0F172A]">CIN •••• {user.cin.slice(-4)}</strong>
+              Identité :{' '}
+              <strong className="text-[#0F172A]">
+                {user ? `CIN •••• ${user.cin.slice(-4)}` : 'Non connectée'}
+              </strong>
             </span>
             <button
               type="button"
@@ -265,9 +288,7 @@ export function AccueilWalletScreen({
         </section>
       </div>
 
-      {/* Bottom 2-Column Content Grid: Citizen Reports + Withdrawal History */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Citizen Reports List */}
         <section
           aria-label="Mes signalements"
           className="lg:col-span-7 rounded-3xl bg-white card-elevated p-5 lg:p-6 space-y-4"
@@ -316,13 +337,17 @@ export function AccueilWalletScreen({
 
           {filteredReports.length === 0 ? (
             <div className="rounded-2xl bg-[#F8FAFC] p-8 text-center space-y-3">
-              <p className="text-sm text-slate-500">Aucun signalement dans cette catégorie.</p>
+              <p className="text-sm text-slate-500">
+                {user
+                  ? 'Aucun signalement enregistré pour le moment.'
+                  : 'Connectez-vous via KYC pour consulter ou soumettre vos signalements.'}
+              </p>
               <button
                 type="button"
-                onClick={onStartReport}
+                onClick={user ? onStartReport : onOpenKyc}
                 className="min-h-[40px] px-4 rounded-xl bg-[#059669] text-white text-xs font-bold"
               >
-                Créer un signalement
+                {user ? 'Créer un signalement' : 'Activer mon compte KYC'}
               </button>
             </div>
           ) : (
@@ -381,7 +406,6 @@ export function AccueilWalletScreen({
           )}
         </section>
 
-        {/* Right: Direct Withdrawal History Summary */}
         <section
           aria-label="Historique des retraits"
           className="lg:col-span-5 rounded-3xl bg-white card-elevated p-5 lg:p-6 space-y-4"
@@ -393,43 +417,51 @@ export function AccueilWalletScreen({
                 Versements D17, Flouci et virements bancaires RIB
               </p>
             </div>
-            <button
-              type="button"
-              onClick={onOpenWallet}
-              className="text-xs font-bold text-[#059669] hover:text-[#047857] flex items-center gap-1 whitespace-nowrap"
-            >
-              <span>Gérer</span>
-              <ArrowRight size={13} aria-hidden="true" />
-            </button>
+            {user && (
+              <button
+                type="button"
+                onClick={onOpenWallet}
+                className="text-xs font-bold text-[#059669] hover:text-[#047857] flex items-center gap-1 whitespace-nowrap"
+              >
+                <span>Gérer</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
+            )}
           </div>
 
-          <ul className="space-y-2.5" data-testid="home-withdrawals-list">
-            {withdrawals.map((item) => (
-              <li
-                key={item.id}
-                className="rounded-2xl bg-[#F8FAFC] border border-slate-200/70 px-4 py-3 flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-[#0F172A] truncate">
-                    {item.channel} <span className="font-normal text-slate-500">· {item.destination}</span>
-                  </p>
-                  <p className="mt-0.5 text-xs text-slate-500 truncate">
-                    {item.dateLabel} · <span className="font-mono">{item.reference}</span>
-                  </p>
-                </div>
-                <div className="shrink-0 text-right flex flex-col items-end gap-1">
-                  <span className="font-mono text-sm font-bold text-[#0F172A] tabular-nums">
-                    -{formatTnd(item.amountTnd)}
-                  </span>
-                  {renderWithdrawalStatus(item.status)}
-                </div>
-              </li>
-            ))}
-          </ul>
+          {withdrawals.length === 0 ? (
+            <div className="rounded-2xl bg-[#F8FAFC] p-6 text-center text-xs text-slate-500">
+              Aucun retrait enregistré pour le moment.
+            </div>
+          ) : (
+            <ul className="space-y-2.5" data-testid="home-withdrawals-list">
+              {withdrawals.map((item) => (
+                <li
+                  key={item.id}
+                  className="rounded-2xl bg-[#F8FAFC] border border-slate-200/70 px-4 py-3 flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-[#0F172A] truncate">
+                      {item.channel}{' '}
+                      <span className="font-normal text-slate-500">· {item.destination}</span>
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500 truncate">
+                      {item.dateLabel} · <span className="font-mono">{item.reference}</span>
+                    </p>
+                  </div>
+                  <div className="shrink-0 text-right flex flex-col items-end gap-1">
+                    <span className="font-mono text-sm font-bold text-[#0F172A] tabular-nums">
+                      -{formatTnd(item.amountTnd)}
+                    </span>
+                    {renderWithdrawalStatus(item.status)}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       </div>
 
-      {/* Report Detail Modal */}
       {selectedReport && (
         <div
           className="fixed inset-0 z-50 bg-[#0F172A]/60 backdrop-blur-xs flex items-center justify-center p-4"

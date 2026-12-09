@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, Lock, ShieldCheck, Smartphone } from 'lucide-react';
-import type { CitizenUser, PayoutChannel } from '../../types/signali';
+import type { CitizenReport, CitizenUser, PayoutChannel, WithdrawalRecord } from '../../types/signali';
+import { ApiError, signaliApi } from '../../utils/apiClient';
 import {
   validateOtpCode,
   validatePayoutDestination,
@@ -9,8 +10,14 @@ import {
 } from '../../utils/signaliLogic';
 
 interface KycAuthScreenProps {
-  initialUser: CitizenUser;
-  onCompleteAuth: (user: CitizenUser) => void;
+  initialUser: CitizenUser | null;
+  onCompleteAuth: (payload: {
+    token: string;
+    user: CitizenUser;
+    balanceTnd: number;
+    reports: CitizenReport[];
+    withdrawals: WithdrawalRecord[];
+  }) => void;
   onBackToHome: () => void;
 }
 
@@ -22,18 +29,20 @@ export function KycAuthScreen({
   onBackToHome,
 }: KycAuthScreenProps) {
   const [step, setStep] = useState<AuthStep>('identity');
-  const [cin, setCin] = useState(initialUser.cin);
-  const [phone, setPhone] = useState(initialUser.phone);
+  const [fullName, setFullName] = useState(initialUser?.fullName ?? '');
+  const [cin, setCin] = useState(initialUser?.cin ?? '');
+  const [phone, setPhone] = useState(initialUser?.phone ?? '');
   const [otpDigits, setOtpDigits] = useState<string[]>(['', '', '', '', '', '']);
-  const [channel, setChannel] = useState<PayoutChannel>(initialUser.payoutChannel);
-  const [destination, setDestination] = useState(initialUser.payoutDestination);
+  const [channel, setChannel] = useState<PayoutChannel>(initialUser?.payoutChannel ?? 'D17');
+  const [destination, setDestination] = useState(initialUser?.payoutDestination ?? '');
+  const [sandboxOtpNotice, setSandboxOtpNotice] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [otpResentNotice, setOtpResentNotice] = useState(false);
 
   const otpRefs = useRef<Array<HTMLInputElement | null>>([]);
 
-  const handleIdentitySubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleIdentitySubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     const cinCheck = validateTunisianCin(cin);
     if (!cinCheck.valid) {
       setError(cinCheck.error ?? 'CIN invalide.');
@@ -44,9 +53,23 @@ export function KycAuthScreen({
       setError(phoneCheck.error ?? 'Téléphone invalide.');
       return;
     }
+
+    setLoading(true);
     setError(null);
-    setStep('otp');
-    setTimeout(() => otpRefs.current[0]?.focus(), 60);
+    try {
+      const res = await signaliApi.requestOtp(cin, phone);
+      setSandboxOtpNotice(
+        res.sandboxOtpPreview
+          ? `Mode hors-production (sans passerelle SMS) : code ${res.sandboxOtpPreview}`
+          : null
+      );
+      setStep('otp');
+      setTimeout(() => otpRefs.current[0]?.focus(), 60);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Erreur lors de l’envoi du SMS OTP.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleOtpDigitChange = (index: number, rawValue: string) => {
@@ -97,7 +120,7 @@ export function KycAuthScreen({
     setStep('payout');
   };
 
-  const handleFinishPayout = (e: React.FormEvent) => {
+  const handleFinishPayout = async (e: React.FormEvent) => {
     e.preventDefault();
     const destToUse = destination.trim();
     const check = validatePayoutDestination(channel, destToUse);
@@ -105,26 +128,24 @@ export function KycAuthScreen({
       setError(check.error ?? 'Destination de retrait invalide.');
       return;
     }
-    setError(null);
-    onCompleteAuth({
-      ...initialUser,
-      cin,
-      phone,
-      payoutChannel: channel,
-      payoutDestination: destToUse,
-      verified: true,
-    });
-  };
 
-  const fillDemoIdentity = () => {
-    setCin('09481234');
-    setPhone('22458910');
+    setLoading(true);
     setError(null);
-  };
-
-  const fillDemoOtp = () => {
-    setOtpDigits(['1', '2', '3', '4', '5', '6']);
-    setError(null);
+    try {
+      const result = await signaliApi.verifyKyc({
+        cin,
+        phone,
+        otp: otpDigits.join(''),
+        payoutChannel: channel,
+        payoutDestination: destToUse,
+        fullName: fullName.trim() || undefined,
+      });
+      onCompleteAuth(result);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Vérification KYC refusée.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -149,7 +170,6 @@ export function KycAuthScreen({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: 3-Step KYC Form */}
         <section className="lg:col-span-7 rounded-3xl bg-white card-elevated p-6 lg:p-7 space-y-6">
           <div className="grid grid-cols-3 gap-2" role="tablist" aria-label="Étapes KYC">
             {(
@@ -182,8 +202,23 @@ export function KycAuthScreen({
               <div>
                 <h2 className="text-lg font-bold text-[#0F172A]">Identité Nationale Tunisienne</h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  Saisissez votre numéro de CIN (8 chiffres) et votre mobile tunisien (+216).
+                  Saisissez votre nom, votre numéro de CIN (8 chiffres) et votre mobile tunisien (+216).
                 </p>
+              </div>
+
+              <div>
+                <label htmlFor="fullname-input" className="block text-xs font-bold text-[#0F172A] mb-1.5">
+                  Nom complet (optionnel)
+                </label>
+                <input
+                  id="fullname-input"
+                  type="text"
+                  maxLength={80}
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Ex : Youssef Ben Ali"
+                  className="w-full h-11 px-4 rounded-xl bg-[#F8FAFC] border border-slate-200 text-sm font-semibold text-[#0F172A] focus:outline-none focus:border-[#059669]"
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -231,14 +266,6 @@ export function KycAuthScreen({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={fillDemoIdentity}
-                className="text-xs font-bold text-[#059669] hover:underline"
-              >
-                Pré-remplir avec un profil citoyen de démonstration
-              </button>
-
               {error && (
                 <p role="alert" className="text-xs font-semibold text-[#DC2626] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
                   {error}
@@ -247,9 +274,10 @@ export function KycAuthScreen({
 
               <button
                 type="submit"
-                className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
+                disabled={loading}
+                className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
               >
-                <span>Envoyer le code OTP par SMS</span>
+                <span>{loading ? 'Envoi du code SMS...' : 'Envoyer le code OTP par SMS'}</span>
                 <ArrowRight size={17} aria-hidden="true" />
               </button>
             </form>
@@ -265,6 +293,11 @@ export function KycAuthScreen({
                 <p className="text-xs text-slate-600">
                   Code envoyé au <span className="font-mono font-bold text-[#0F172A]">+216 {phone}</span>.
                 </p>
+                {sandboxOtpNotice && (
+                  <p className="mt-2 text-xs font-mono font-semibold text-[#059669] bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+                    {sandboxOtpNotice}
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-6 gap-2.5 max-w-md" role="group" aria-label="Code OTP à 6 chiffres">
@@ -286,22 +319,16 @@ export function KycAuthScreen({
                 ))}
               </div>
 
-              <div className="flex items-center gap-6 text-xs">
-                <button
-                  type="button"
-                  onClick={fillDemoOtp}
-                  className="font-bold text-[#059669] hover:underline"
-                >
-                  Utiliser le code de test (123456)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOtpResentNotice(true)}
-                  className="font-medium text-slate-600 hover:text-[#0F172A]"
-                >
-                  {otpResentNotice ? 'Code renvoyé !' : 'Renvoyer le SMS'}
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleIdentitySubmit();
+                }}
+                disabled={loading}
+                className="text-xs font-medium text-slate-600 hover:text-[#0F172A]"
+              >
+                Renvoyer le SMS
+              </button>
 
               {error && (
                 <p role="alert" className="text-xs font-semibold text-[#DC2626] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
@@ -386,29 +413,32 @@ export function KycAuthScreen({
 
               <button
                 type="submit"
-                className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
+                disabled={loading}
+                className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
               >
                 <CheckCircle2 size={17} aria-hidden="true" />
-                <span>Enregistrer et activer le profil KYC</span>
+                <span>{loading ? 'Activation en cours...' : 'Enregistrer et activer le profil KYC'}</span>
               </button>
             </form>
           )}
         </section>
 
-        {/* Right: Trust Score & Compliance Card */}
         <aside className="lg:col-span-5 rounded-3xl bg-white card-elevated p-6 space-y-5">
           <div className="flex items-center gap-3.5">
             <div className="w-12 h-12 rounded-2xl bg-[#0F172A] text-[#34D399] font-display font-bold text-lg flex items-center justify-center shrink-0">
-              {initialUser.fullName
+              {(initialUser?.fullName || fullName || 'SG')
                 .split(' ')
                 .slice(0, 2)
-                .map((n) => n[0])
+                .map((n) => n[0]?.toUpperCase() ?? '')
                 .join('')}
             </div>
             <div>
-              <h2 className="text-base font-bold text-[#0F172A]">{initialUser.fullName}</h2>
+              <h2 className="text-base font-bold text-[#0F172A]">
+                {initialUser?.fullName || fullName || 'Profil Citoyen Signali'}
+              </h2>
               <p className="text-xs font-mono text-slate-500 tabular-nums">
-                CIN •••• {initialUser.cin.slice(-4)} · +216 {initialUser.phone}
+                {cin ? `CIN •••• ${cin.slice(-4)}` : 'CIN non vérifiée'}
+                {phone ? ` · +216 ${phone}` : ''}
               </p>
             </div>
           </div>
@@ -420,24 +450,24 @@ export function KycAuthScreen({
                 <span>Trust Score Citoyen</span>
               </span>
               <span className="font-mono text-base font-bold text-[#059669] tabular-nums">
-                {initialUser.trustScore}/100
+                {initialUser?.trustScore ?? 0}/100
               </span>
             </div>
             <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
               <div
                 className="h-full bg-[#059669] rounded-full"
-                style={{ width: `${initialUser.trustScore}%` }}
+                style={{ width: `${initialUser?.trustScore ?? 0}%` }}
               />
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Un Trust Score supérieur à 85 accélère l’instruction municipale et débloque le versement sous 48h.
+              Un Trust Score élevé accélère l’instruction municipale et sécurise vos versements (70% de chaque amende validée).
             </p>
           </div>
 
           <div className="flex items-start gap-2 text-xs text-slate-500">
             <Lock size={14} className="shrink-0 mt-0.5 text-[#059669]" aria-hidden="true" />
             <span>
-              Données chiffrées et hébergées conformément aux directives de protection des données (INPDP Tunisie).
+              Données chiffrées et validées côté serveur conformément aux directives de protection des données (INPDP Tunisie).
             </span>
           </div>
         </aside>

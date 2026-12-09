@@ -17,6 +17,7 @@ class KycAuthScreen extends StatefulWidget {
 }
 
 class _KycAuthScreenState extends State<KycAuthScreen> {
+  late final TextEditingController _fullNameController;
   late final TextEditingController _cinController;
   late final TextEditingController _phoneController;
   final TextEditingController _otpController = TextEditingController();
@@ -25,19 +26,23 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
   late PayoutChannel _channel;
   bool _otpSent = false;
   bool _loading = false;
+  String? _sandboxOtpNotice;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    _cinController = TextEditingController(text: widget.store.user.cin);
-    _phoneController = TextEditingController(text: widget.store.user.phone);
-    _channel = widget.store.user.payoutChannel;
-    _destController = TextEditingController(text: widget.store.user.payoutDestination);
+    final current = widget.store.user;
+    _fullNameController = TextEditingController(text: current?.fullName ?? '');
+    _cinController = TextEditingController(text: current?.cin ?? '');
+    _phoneController = TextEditingController(text: current?.phone ?? '');
+    _channel = current?.payoutChannel ?? PayoutChannel.d17;
+    _destController = TextEditingController(text: current?.payoutDestination ?? '');
   }
 
   @override
   void dispose() {
+    _fullNameController.dispose();
     _cinController.dispose();
     _phoneController.dispose();
     _otpController.dispose();
@@ -47,9 +52,9 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
 
   Future<void> _sendOtp() async {
     final cin = _cinController.text.trim();
-    final phone = _phoneController.text.trim();
+    final phone = SignaliValidators.normalizePhone(_phoneController.text);
     if (!SignaliValidators.isValidCin(cin)) {
-      setState(() => _error = 'Le numéro CIN tunisien doit contenir 8 chiffres.');
+      setState(() => _error = 'Le numéro CIN tunisien doit contenir exactement 8 chiffres.');
       return;
     }
     if (!SignaliValidators.isValidTunisianPhone(phone)) {
@@ -60,19 +65,34 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
       _loading = true;
       _error = null;
     });
-    await widget.store.api.requestSmsOtp(cin: cin, phone: phone);
-    if (!mounted) return;
-    setState(() {
-      _loading = false;
-      _otpSent = true;
-    });
+    try {
+      final outcome = await widget.store.api.requestSmsOtp(cin: cin, phone: phone);
+      if (!mounted) return;
+      if (_channel != PayoutChannel.rib && _destController.text.trim().isEmpty) {
+        _destController.text = phone;
+      }
+      setState(() {
+        _loading = false;
+        _otpSent = true;
+        _sandboxOtpNotice = outcome.sandboxOtpPreview != null
+            ? 'Mode hors-production (sans passerelle SMS) : code ${outcome.sandboxOtpPreview}'
+            : null;
+      });
+    } on SignaliApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.message;
+      });
+    }
   }
 
   Future<void> _confirmKyc() async {
+    final fullName = _fullNameController.text.trim();
     final cin = _cinController.text.trim();
-    final phone = _phoneController.text.trim();
+    final phone = SignaliValidators.normalizePhone(_phoneController.text);
     final otp = _otpController.text.trim();
-    final dest = _destController.text.trim();
+    final dest = _destController.text.replaceAll(RegExp(r'\s+'), '');
 
     if (!SignaliValidators.isValidOtp(otp)) {
       setState(() => _error = 'Saisissez le code OTP SMS à 6 chiffres.');
@@ -80,24 +100,34 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
     }
     if (!SignaliValidators.isValidPayoutDestination(_channel, dest)) {
       setState(() => _error = _channel == PayoutChannel.rib
-          ? 'Un RIB bancaire valide comporte 20 chiffres.'
+          ? 'Un RIB bancaire tunisien valide comporte 20 chiffres.'
           : 'Saisissez un numéro mobile ${SignaliValidators.channelLabel(_channel)} à 8 chiffres.');
       return;
     }
+
     setState(() {
       _loading = true;
       _error = null;
     });
-    await widget.store.completeKyc(
-      cin: cin,
-      phone: phone,
-      otpCode: otp,
-      channel: _channel,
-      destination: dest,
-    );
-    if (!mounted) return;
-    setState(() => _loading = false);
-    widget.onVerified();
+    try {
+      await widget.store.completeKyc(
+        fullName: fullName,
+        cin: cin,
+        phone: phone,
+        otpCode: otp,
+        channel: _channel,
+        destination: dest,
+      );
+      if (!mounted) return;
+      setState(() => _loading = false);
+      widget.onVerified();
+    } on SignaliApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.message;
+      });
+    }
   }
 
   @override
@@ -132,12 +162,22 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 TextField(
+                  controller: _fullNameController,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'Nom complet (optionnel)',
+                    hintText: 'Ex. Amira Ben Salem',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
                   controller: _cinController,
                   keyboardType: TextInputType.number,
                   maxLength: 8,
                   decoration: const InputDecoration(
                     labelText: 'Numéro CIN tunisien (8 chiffres)',
-                    hintText: '09841234',
+                    hintText: '09481234',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -161,17 +201,40 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
                     backgroundColor: const Color(0xFF0F172A),
                     foregroundColor: Colors.white,
                   ),
-                  child: Text(_otpSent ? 'Renvoyer le code OTP SMS' : 'Envoyer le code OTP SMS'),
+                  child: Text(_loading && !_otpSent
+                      ? 'Envoi en cours...'
+                      : _otpSent
+                          ? 'Renvoyer le code OTP SMS'
+                          : 'Envoyer le code OTP SMS'),
                 ),
                 if (_otpSent) ...[
                   const SizedBox(height: 16),
+                  if (_sandboxOtpNotice != null) ...[
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFECFDF5),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFA7F3D0)),
+                      ),
+                      child: Text(
+                        _sandboxOtpNotice!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF059669),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   TextField(
                     controller: _otpController,
                     keyboardType: TextInputType.number,
                     maxLength: 6,
                     decoration: const InputDecoration(
                       labelText: 'Code OTP SMS (6 chiffres)',
-                      hintText: '482910',
+                      hintText: 'Code à 6 chiffres',
                       border: OutlineInputBorder(),
                     ),
                   ),
@@ -191,11 +254,9 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
                     onSelectionChanged: (sel) {
                       setState(() {
                         _channel = sel.first;
-                        if (_channel == PayoutChannel.rib && _destController.text.length < 20) {
-                          _destController.text = '08001234567890128841';
-                        } else if (_channel != PayoutChannel.rib) {
-                          _destController.text = _phoneController.text.trim();
-                        }
+                        _destController.text = _channel == PayoutChannel.rib
+                            ? ''
+                            : SignaliValidators.normalizePhone(_phoneController.text);
                       });
                     },
                   ),
@@ -219,7 +280,7 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
                       backgroundColor: const Color(0xFF059669),
                       foregroundColor: Colors.white,
                     ),
-                    child: const Text('Valider mon identité KYC'),
+                    child: Text(_loading ? 'Validation en cours...' : 'Valider mon identité KYC'),
                   ),
                 ],
                 if (_error != null) ...[
