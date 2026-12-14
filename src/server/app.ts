@@ -15,13 +15,24 @@ import {
   verifyFirebasePhoneIdToken,
   type FirebaseIdTokenVerifier,
 } from './firebaseToken.ts';
-import { defaultStore, type SignaliStoreEngine, type StoredReport } from './store.ts';
+import {
+  CinOcrError,
+  extractTunisianCinWithGemini,
+  type CinOcrExtractor,
+} from './cinOcr.ts';
+import {
+  defaultStore,
+  type SignaliStoreEngine,
+  type StoredCitizen,
+  type StoredReport,
+} from './store.ts';
 import {
   ALLOWED_CATEGORIES,
   MAX_IMAGE_BYTES,
   computeFineSplit,
   detectImageFormat,
   isValidCin,
+  isValidCitizenPassword,
   isValidOtp,
   isValidPayoutDestination,
   isValidPlate,
@@ -29,9 +40,22 @@ import {
   normalizePhone,
   normalizePlate,
   parseAndValidateGps,
+  parseCitizenIdentifier,
+  validateKycProfileFields,
   type InfractionCategory,
   type PayoutChannel,
 } from './validation.ts';
+
+const DUMMY_CITIZEN_HASH = hashSecret('SignaliTimingGuardPlaceholder!');
+
+function sanitizeCitizen(citizen: StoredCitizen) {
+  const { passwordHash: _passwordHash, cinPhotos, ...safe } = citizen;
+  return {
+    ...safe,
+    cinPhotosVerified: Boolean(cinPhotos?.rectoFile && cinPhotos?.versoFile),
+    cinPhotosCapturedAt: cinPhotos?.capturedAt,
+  };
+}
 
 interface AuthenticatedRequest extends Request {
   auth?: AuthTokenPayload;
@@ -76,10 +100,12 @@ export function createSignaliApp(options?: {
   store?: SignaliStoreEngine;
   isProduction?: boolean;
   verifyFirebaseIdToken?: FirebaseIdTokenVerifier;
+  extractCinFromImages?: CinOcrExtractor;
 }) {
   const store = options?.store ?? defaultStore;
   const isProduction = options?.isProduction ?? process.env.NODE_ENV === 'production';
   const verifyFirebaseToken = options?.verifyFirebaseIdToken ?? verifyFirebasePhoneIdToken;
+  const extractCinFromImages = options?.extractCinFromImages ?? extractTunisianCinWithGemini;
   const app = express();
   const rateLimiter = new RateLimiter();
   const allowedOrigins = getAllowedOrigins();
@@ -129,6 +155,25 @@ export function createSignaliApp(options?: {
       files: 1,
     },
   });
+
+  const kycUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: MAX_IMAGE_BYTES,
+      files: 2,
+    },
+  });
+
+  const maybeKycMultipart = (req: Request, res: Response, next: NextFunction) => {
+    if (req.is('multipart/form-data')) {
+      kycUpload.fields([
+        { name: 'cinRecto', maxCount: 1 },
+        { name: 'cinVerso', maxCount: 1 },
+      ])(req, res, next);
+      return;
+    }
+    next();
+  };
 
   const requireCitizen = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     const payload = verifyBearerToken(getBearerToken(req));
@@ -195,7 +240,7 @@ export function createSignaliApp(options?: {
     res.json({
       authenticated: true,
       environment: isProduction ? 'production' : 'development',
-      user,
+      user: sanitizeCitizen(user),
       balanceTnd: user.balanceTnd,
       reports,
       withdrawals,
@@ -270,9 +315,18 @@ export function createSignaliApp(options?: {
     const payoutChannel = String(req.body?.payoutChannel ?? '').trim() as PayoutChannel;
     const payoutDestination = String(req.body?.payoutDestination ?? '').replace(/\s+/g, '');
     const fullName = String(req.body?.fullName ?? 'Citoyen Vérifié').trim().slice(0, 80) || 'Citoyen Vérifié';
+    const hasPassword = req.body?.password !== undefined;
+    const rawPassword = hasPassword ? String(req.body.password) : '';
 
     if (!isValidCin(cin) || !isValidTunisianPhone(phone)) {
       res.status(400).json({ error: 'CIN ou téléphone tunisien invalide.', code: 'INVALID_IDENTITY' });
+      return;
+    }
+    if (hasPassword && !isValidCitizenPassword(rawPassword)) {
+      res.status(400).json({
+        error: 'Le mot de passe doit contenir au moins 8 caractères.',
+        code: 'INVALID_PASSWORD',
+      });
       return;
     }
     if (!isValidOtp(otp)) {
@@ -295,6 +349,15 @@ export function createSignaliApp(options?: {
     }
 
     const db = store.readDb();
+    const phoneOwner = db.users.find((u) => u.phone === phone && u.cin !== cin);
+    if (phoneOwner) {
+      res.status(409).json({
+        error: 'Ce numéro de téléphone est déjà associé à un autre compte Signali.',
+        code: 'PHONE_ALREADY_IN_USE',
+      });
+      return;
+    }
+
     const challenge = db.otpChallenges.find((c) => c.phone === phone && c.cin === cin);
     if (!challenge) {
       res.status(401).json({ error: 'Aucun code OTP actif. Demandez un nouveau SMS.', code: 'OTP_NOT_FOUND' });
@@ -321,9 +384,11 @@ export function createSignaliApp(options?: {
     db.otpChallenges = db.otpChallenges.filter((c) => c.id !== challenge.id);
 
     let citizen = db.users.find((u) => u.cin === cin);
+    const passwordHash = hasPassword ? hashSecret(rawPassword) : undefined;
     if (!citizen) {
       citizen = {
         id: `USR-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+        ...(passwordHash ? { passwordHash } : {}),
         fullName,
         cin,
         phone,
@@ -336,7 +401,9 @@ export function createSignaliApp(options?: {
       };
       db.users.push(citizen);
     } else {
+      if (passwordHash) citizen.passwordHash = passwordHash;
       citizen.phone = phone;
+      citizen.fullName = fullName || citizen.fullName;
       citizen.payoutChannel = payoutChannel;
       citizen.payoutDestination = payoutDestination;
       citizen.verified = true;
@@ -358,21 +425,173 @@ export function createSignaliApp(options?: {
 
     res.json({
       token,
-      user: citizen,
+      user: sanitizeCitizen(citizen),
       balanceTnd: citizen.balanceTnd,
       reports: db.reports.filter((r) => r.citizenId === citizen!.id),
       withdrawals: db.withdrawals.filter((w) => w.citizenId === citizen!.id),
     });
   });
 
-  // 3b. Synchronisation Firebase Phone Authentication -> Session Citoyenne Signali
-  app.post('/api/auth/firebase-kyc', async (req, res) => {
+  // 3a-bis. Vérification préalable d'unicité Étape 1 (CIN + Téléphone + Mot de passe avant envoi OTP)
+  app.post('/api/auth/signup/check', (req, res) => {
+    const clientIp = req.ip ?? 'unknown';
+    if (!rateLimiter.check(`signup-check:${clientIp}`, 20, 10 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Trop de vérifications. Patientez quelques minutes.',
+        code: 'RATE_LIMITED',
+      });
+      return;
+    }
+
+    const cin = String(req.body?.cin ?? '').replace(/\s+/g, '').trim();
+    const rawPhone = String(req.body?.phone ?? '').replace(/[\s()-]/g, '').trim();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!isValidCin(cin)) {
+      res.status(400).json({
+        error: 'Le numéro CIN tunisien doit contenir exactement 8 chiffres.',
+        code: 'INVALID_CIN',
+      });
+      return;
+    }
+
+    const intlCandidate = rawPhone.startsWith('00') ? `+${rawPhone.slice(2)}` : rawPhone;
+    const isIntl = intlCandidate.startsWith('+');
+    if (isIntl && !/^\+[1-9]\d{6,14}$/.test(intlCandidate)) {
+      res.status(400).json({
+        error: 'Format téléphonique international invalide (ex. +216 22458910).',
+        code: 'INVALID_PHONE',
+      });
+      return;
+    }
+
+    const normalizedPhone =
+      !isIntl || intlCandidate.startsWith('+216')
+        ? normalizePhone(intlCandidate)
+        : intlCandidate;
+
+    if ((!isIntl || intlCandidate.startsWith('+216')) && !isValidTunisianPhone(normalizedPhone)) {
+      res.status(400).json({
+        error: 'Numéro tunisien (+216) à 8 chiffres requis.',
+        code: 'INVALID_PHONE',
+      });
+      return;
+    }
+
+    if (!isValidCitizenPassword(password)) {
+      res.status(400).json({
+        error: 'Le mot de passe doit contenir au moins 8 caractères.',
+        code: 'INVALID_PASSWORD',
+      });
+      return;
+    }
+
+    const db = store.readDb();
+    if (db.users.some((u) => u.cin === cin)) {
+      res.status(409).json({
+        error:
+          'Un compte Signali existe déjà avec ce numéro de CIN. Utilisez l’onglet Connexion.',
+        code: 'CIN_ALREADY_EXISTS',
+      });
+      return;
+    }
+    if (db.users.some((u) => u.phone === normalizedPhone)) {
+      res.status(409).json({
+        error:
+          'Ce numéro de téléphone est déjà associé à un compte Signali. Utilisez l’onglet Connexion.',
+        code: 'PHONE_ALREADY_EXISTS',
+      });
+      return;
+    }
+
+    res.json({ available: true });
+  });
+
+  // 3b-pre. Extraction OCR automatique des photos Recto / Verso de la CIN tunisienne
+  app.post(
+    '/api/auth/cin-ocr',
+    kycUpload.fields([
+      { name: 'recto', maxCount: 1 },
+      { name: 'verso', maxCount: 1 },
+    ]),
+    async (req: Request, res: Response) => {
+      const clientIp = req.ip ?? 'unknown';
+      if (!rateLimiter.check(`cin-ocr:${clientIp}`, 15, 10 * 60 * 1000)) {
+        res.status(429).json({
+          error: 'Trop de requêtes OCR. Complétez vos champs manuellement ou patientez quelques minutes.',
+          code: 'RATE_LIMITED',
+          allowManualFallback: true,
+        });
+        return;
+      }
+
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const rectoFile = files?.recto?.[0];
+      const versoFile = files?.verso?.[0];
+
+      if (!rectoFile?.buffer || !versoFile?.buffer) {
+        res.status(400).json({
+          error: 'Les captures caméra Recto et Verso de la CIN sont requises pour l’OCR.',
+          code: 'MISSING_CIN_PHOTOS',
+          allowManualFallback: true,
+        });
+        return;
+      }
+
+      const rectoFmt = detectImageFormat(rectoFile.buffer);
+      const versoFmt = detectImageFormat(versoFile.buffer);
+      if (!rectoFmt.valid || !rectoFmt.mime || !versoFmt.valid || !versoFmt.mime) {
+        res.status(415).json({
+          error: 'Format d’image CIN non supporté (JPEG, PNG ou WebP requis).',
+          code: 'UNSUPPORTED_IMAGE_FORMAT',
+          allowManualFallback: true,
+        });
+        return;
+      }
+
+      try {
+        const extracted = await extractCinFromImages({
+          recto: { buffer: rectoFile.buffer, mimeType: rectoFmt.mime },
+          verso: { buffer: versoFile.buffer, mimeType: versoFmt.mime },
+        });
+        res.json({ extracted, source: 'gemini' });
+      } catch (err) {
+        if (err instanceof CinOcrError) {
+          res.status(err.status).json({
+            error: err.message,
+            code: err.code,
+            allowManualFallback: true,
+          });
+          return;
+        }
+        res.status(502).json({
+          error: 'Lecture OCR automatique impossible. Saisissez ou corrigez vos champs manuellement.',
+          code: 'OCR_FAILED',
+          allowManualFallback: true,
+        });
+      }
+    }
+  );
+
+  // 3b. Synchronisation Firebase Phone Authentication + Profil complet + Photos CIN protégées
+  app.post('/api/auth/firebase-kyc', maybeKycMultipart, async (req, res) => {
     const idToken = String(req.body?.idToken ?? '').trim();
-    const cin = String(req.body?.cin ?? '').trim();
+    const cin = String(req.body?.cin ?? '').replace(/\s+/g, '').trim();
     const payoutChannel = String(req.body?.payoutChannel ?? '').trim() as PayoutChannel;
     const payoutDestination = String(req.body?.payoutDestination ?? '').replace(/\s+/g, '');
+    const firstNameRaw = req.body?.firstName !== undefined ? String(req.body.firstName) : '';
+    const lastNameRaw = req.body?.lastName !== undefined ? String(req.body.lastName) : '';
+    const birthDateRaw = req.body?.birthDate !== undefined ? String(req.body.birthDate) : '';
+    const birthPlaceRaw = req.body?.birthPlace !== undefined ? String(req.body.birthPlace) : '';
+    const addressRaw = req.body?.address !== undefined ? String(req.body.address) : '';
+    const combinedName = `${firstNameRaw.trim()} ${lastNameRaw.trim()}`.trim();
     const fullName =
-      String(req.body?.fullName ?? 'Citoyen Vérifié').trim().slice(0, 80) || 'Citoyen Vérifié';
+      combinedName.slice(0, 80) ||
+      String(req.body?.fullName ?? 'Citoyen Vérifié').trim().slice(0, 80) ||
+      'Citoyen Vérifié';
+    const hasPassword = req.body?.password !== undefined && String(req.body.password).length > 0;
+    const rawPassword = hasPassword ? String(req.body.password) : '';
+    const isSignupMode = req.body?.mode === 'signup';
 
     if (!idToken || idToken.length > 8192) {
       res.status(400).json({
@@ -385,6 +604,13 @@ export function createSignaliApp(options?: {
       res.status(400).json({
         error: 'Le numéro CIN tunisien doit contenir exactement 8 chiffres.',
         code: 'INVALID_CIN',
+      });
+      return;
+    }
+    if (hasPassword && !isValidCitizenPassword(rawPassword)) {
+      res.status(400).json({
+        error: 'Le mot de passe doit contenir au moins 8 caractères.',
+        code: 'INVALID_PASSWORD',
       });
       return;
     }
@@ -406,6 +632,72 @@ export function createSignaliApp(options?: {
       return;
     }
 
+    const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+    const rectoFile = files?.cinRecto?.[0];
+    const versoFile = files?.cinVerso?.[0];
+
+    let sanitizedIdentity:
+      | { lastName: string; firstName: string; birthDate: string; birthPlace: string; address: string }
+      | undefined;
+    let rectoFormat: { ext: '.jpg' | '.png' | '.webp' } | undefined;
+    let versoFormat: { ext: '.jpg' | '.png' | '.webp' } | undefined;
+
+    if (isSignupMode) {
+      const identityCheck = validateKycProfileFields({
+        lastName: lastNameRaw,
+        firstName: firstNameRaw,
+        birthDate: birthDateRaw,
+        birthPlace: birthPlaceRaw,
+        address: addressRaw,
+      });
+      if (!identityCheck.valid || !identityCheck.sanitized) {
+        res.status(400).json({
+          error: identityCheck.error ?? 'Informations d’identité CIN incomplètes.',
+          code: 'INVALID_IDENTITY_FIELDS',
+        });
+        return;
+      }
+      sanitizedIdentity = identityCheck.sanitized;
+
+      if (!rectoFile?.buffer || !versoFile?.buffer) {
+        res.status(400).json({
+          error: 'Les deux photos caméra en direct de votre CIN (Recto et Verso) sont obligatoires.',
+          code: 'MISSING_CIN_PHOTOS',
+        });
+        return;
+      }
+      const rFmt = detectImageFormat(rectoFile.buffer);
+      const vFmt = detectImageFormat(versoFile.buffer);
+      if (!rFmt.valid || !rFmt.ext || !vFmt.valid || !vFmt.ext) {
+        res.status(415).json({
+          error: 'Format photo CIN invalide. Utilisez la caméra en direct (JPEG, PNG ou WebP).',
+          code: 'UNSUPPORTED_IMAGE_FORMAT',
+        });
+        return;
+      }
+      rectoFormat = { ext: rFmt.ext };
+      versoFormat = { ext: vFmt.ext };
+    } else if (rectoFile?.buffer || versoFile?.buffer) {
+      if (!rectoFile?.buffer || !versoFile?.buffer) {
+        res.status(400).json({
+          error: 'Fournissez à la fois le Recto et le Verso de la CIN.',
+          code: 'MISSING_CIN_PHOTOS',
+        });
+        return;
+      }
+      const rFmt = detectImageFormat(rectoFile.buffer);
+      const vFmt = detectImageFormat(versoFile.buffer);
+      if (!rFmt.valid || !rFmt.ext || !vFmt.valid || !vFmt.ext) {
+        res.status(415).json({
+          error: 'Format photo CIN invalide (JPEG, PNG ou WebP requis).',
+          code: 'UNSUPPORTED_IMAGE_FORMAT',
+        });
+        return;
+      }
+      rectoFormat = { ext: rFmt.ext };
+      versoFormat = { ext: vFmt.ext };
+    }
+
     let verifiedFirebase;
     try {
       verifiedFirebase = await verifyFirebaseToken(idToken);
@@ -425,29 +717,71 @@ export function createSignaliApp(options?: {
       : verifiedFirebase.phoneNumber;
 
     const db = store.readDb();
+    if (isSignupMode && db.users.some((u) => u.cin === cin)) {
+      res.status(409).json({
+        error: 'Un compte Signali existe déjà avec ce numéro de CIN.',
+        code: 'CIN_ALREADY_EXISTS',
+      });
+      return;
+    }
+    const phoneOwner = db.users.find((u) => u.phone === normalizedPhone && (isSignupMode || u.cin !== cin));
+    if (phoneOwner) {
+      res.status(409).json({
+        error: 'Ce numéro de téléphone est déjà associé à un autre compte Signali.',
+        code: 'PHONE_ALREADY_IN_USE',
+      });
+      return;
+    }
+
+    let savedCinPhotos: { rectoFile: string; versoFile: string; capturedAt: string } | undefined;
+    if (rectoFile?.buffer && versoFile?.buffer && rectoFormat && versoFormat) {
+      const rectoName = `kyc-recto-${crypto.randomUUID()}${rectoFormat.ext}`;
+      const versoName = `kyc-verso-${crypto.randomUUID()}${versoFormat.ext}`;
+      savedCinPhotos = {
+        rectoFile: store.saveKycCinPhoto(rectoName, rectoFile.buffer),
+        versoFile: store.saveKycCinPhoto(versoName, versoFile.buffer),
+        capturedAt: new Date().toISOString(),
+      };
+    }
+
     let citizen = db.users.find(
       (u) => u.firebaseUid === verifiedFirebase.uid || u.cin === cin
     );
+    const passwordHash = hasPassword ? hashSecret(rawPassword) : undefined;
 
     if (!citizen) {
       citizen = {
         id: `USR-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
         firebaseUid: verifiedFirebase.uid,
+        ...(passwordHash ? { passwordHash } : {}),
         fullName,
+        ...(sanitizedIdentity ?? {}),
         cin,
         phone: normalizedPhone,
         trustScore: 85,
         payoutChannel,
         payoutDestination,
         verified: true,
+        ...(savedCinPhotos ? { cinPhotos: savedCinPhotos } : {}),
         balanceTnd: 0,
         createdAt: new Date().toISOString(),
       };
       db.users.push(citizen);
     } else {
       citizen.firebaseUid = verifiedFirebase.uid;
+      if (passwordHash) citizen.passwordHash = passwordHash;
       citizen.phone = normalizedPhone;
       citizen.fullName = fullName || citizen.fullName;
+      if (sanitizedIdentity) {
+        citizen.firstName = sanitizedIdentity.firstName;
+        citizen.lastName = sanitizedIdentity.lastName;
+        citizen.birthDate = sanitizedIdentity.birthDate;
+        citizen.birthPlace = sanitizedIdentity.birthPlace;
+        citizen.address = sanitizedIdentity.address;
+      }
+      if (savedCinPhotos) {
+        citizen.cinPhotos = savedCinPhotos;
+      }
       citizen.payoutChannel = payoutChannel;
       citizen.payoutDestination = payoutDestination;
       citizen.verified = true;
@@ -469,10 +803,82 @@ export function createSignaliApp(options?: {
 
     res.json({
       token,
-      user: citizen,
+      user: sanitizeCitizen(citizen),
       balanceTnd: citizen.balanceTnd,
       reports: db.reports.filter((r) => r.citizenId === citizen!.id),
       withdrawals: db.withdrawals.filter((w) => w.citizenId === citizen!.id),
+    });
+  });
+
+  // 3c. Connexion Citoyenne (CIN 8 chiffres ou Téléphone +216... + Mot de passe hashé)
+  app.post('/api/auth/login', (req, res) => {
+    const clientIp = req.ip ?? 'unknown';
+    const rawIdentifier = String(req.body?.identifier ?? '').trim();
+    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    const parsed = parseCitizenIdentifier(rawIdentifier);
+    if (!parsed.valid) {
+      res.status(400).json({
+        error: parsed.error ?? 'Identifiant invalide.',
+        code: 'INVALID_IDENTIFIER',
+      });
+      return;
+    }
+
+    if (!rawPassword || rawPassword.length > 128) {
+      res.status(400).json({
+        error: 'Mot de passe requis.',
+        code: 'MISSING_PASSWORD',
+      });
+      return;
+    }
+
+    if (!rateLimiter.check(`citizen-login:${clientIp}:${parsed.cleaned}`, 10, 10 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Trop de tentatives de connexion. Patientez quelques minutes.',
+        code: 'RATE_LIMITED',
+      });
+      return;
+    }
+
+    const db = store.readDb();
+    const citizen = db.users.find((u) => {
+      if (parsed.cinCandidate && u.cin === parsed.cinCandidate) return true;
+      if (parsed.phoneCandidate && u.phone === parsed.phoneCandidate) return true;
+      return u.phone === parsed.cleaned;
+    });
+
+    const hashToCheck = citizen?.passwordHash ?? DUMMY_CITIZEN_HASH;
+    const passwordMatches = verifySecretHash(rawPassword, hashToCheck);
+
+    if (!citizen || !citizen.passwordHash || !passwordMatches) {
+      res.status(401).json({
+        error: 'Identifiant (CIN / téléphone) ou mot de passe incorrect.',
+        code: 'INVALID_CREDENTIALS',
+      });
+      return;
+    }
+
+    db.tempLogs.push({
+      id: crypto.randomUUID(),
+      action: 'CITIZEN_LOGIN',
+      actorRole: 'citizen',
+      createdAt: new Date().toISOString(),
+    });
+    store.writeDb(db);
+
+    const token = signBearerToken({
+      sub: citizen.id,
+      role: 'citizen',
+      cinLast4: citizen.cin.slice(-4),
+    });
+
+    res.json({
+      token,
+      user: sanitizeCitizen(citizen),
+      balanceTnd: citizen.balanceTnd,
+      reports: db.reports.filter((r) => r.citizenId === citizen.id),
+      withdrawals: db.withdrawals.filter((w) => w.citizenId === citizen.id),
     });
   });
 
@@ -673,6 +1079,52 @@ export function createSignaliApp(options?: {
       res.status(404).json({ error: 'Média introuvable.', code: 'MEDIA_NOT_FOUND' });
       return;
     }
+    res.sendFile(targetPath);
+  });
+
+  // Lecture strictement protégée des photos CIN (propriétaire authentifié ou autorité/admin)
+  app.get('/api/kyc/cin-photo/:side', requireCitizen, (req: AuthenticatedRequest, res) => {
+    const side = String(req.params.side ?? '').trim();
+    if (side !== 'recto' && side !== 'verso') {
+      res.status(400).json({ error: 'Face CIN invalide (recto ou verso).', code: 'INVALID_CIN_SIDE' });
+      return;
+    }
+    const db = store.readDb();
+    const citizen = db.users.find((u) => u.id === req.auth?.sub);
+    const fileName = side === 'recto' ? citizen?.cinPhotos?.rectoFile : citizen?.cinPhotos?.versoFile;
+    if (!fileName) {
+      res.status(404).json({ error: 'Photo CIN introuvable.', code: 'CIN_PHOTO_NOT_FOUND' });
+      return;
+    }
+    const targetPath = store.readKycCinPhoto(fileName);
+    if (!targetPath) {
+      res.status(404).json({ error: 'Photo CIN introuvable.', code: 'CIN_PHOTO_NOT_FOUND' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.sendFile(targetPath);
+  });
+
+  app.get('/api/authority/citizens/:citizenId/cin-photo/:side', requireAdmin, (req, res) => {
+    const citizenId = String(req.params.citizenId ?? '').trim();
+    const side = String(req.params.side ?? '').trim();
+    if (side !== 'recto' && side !== 'verso') {
+      res.status(400).json({ error: 'Face CIN invalide (recto ou verso).', code: 'INVALID_CIN_SIDE' });
+      return;
+    }
+    const db = store.readDb();
+    const citizen = db.users.find((u) => u.id === citizenId);
+    const fileName = side === 'recto' ? citizen?.cinPhotos?.rectoFile : citizen?.cinPhotos?.versoFile;
+    if (!fileName) {
+      res.status(404).json({ error: 'Photo CIN introuvable.', code: 'CIN_PHOTO_NOT_FOUND' });
+      return;
+    }
+    const targetPath = store.readKycCinPhoto(fileName);
+    if (!targetPath) {
+      res.status(404).json({ error: 'Photo CIN introuvable.', code: 'CIN_PHOTO_NOT_FOUND' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
     res.sendFile(targetPath);
   });
 

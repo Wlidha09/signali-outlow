@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../models/signali_models.dart';
+import 'biometric_auth_service.dart';
 import 'firebase_phone_auth_service.dart';
 
 class SignaliApiException implements Exception {
@@ -181,22 +182,108 @@ class SignaliApiService {
     required String otpCode,
     required PayoutChannel channel,
     required String destination,
+    String? password,
   }) async {
+    final payload = <String, dynamic>{
+      'fullName': fullName.trim().isEmpty ? 'Citoyen Vérifié' : fullName.trim(),
+      'cin': cin.trim(),
+      'phone': SignaliValidators.normalizePhone(phone),
+      'otp': otpCode.trim(),
+      'payoutChannel': SignaliValidators.channelLabel(channel),
+      'payoutDestination': destination.replaceAll(RegExp(r'\s+'), ''),
+    };
+    if (password != null && password.isNotEmpty) {
+      payload['password'] = password;
+    }
     final res = await _send(
       () => _client.post(
         Uri.parse('$baseUrl/api/auth/verify-kyc'),
         headers: _headers(),
-        body: jsonEncode({
-          'fullName': fullName.trim().isEmpty ? 'Citoyen Vérifié' : fullName.trim(),
-          'cin': cin.trim(),
-          'phone': SignaliValidators.normalizePhone(phone),
-          'otp': otpCode.trim(),
-          'payoutChannel': SignaliValidators.channelLabel(channel),
-          'payoutDestination': destination.replaceAll(RegExp(r'\s+'), ''),
-        }),
+        body: jsonEncode(payload),
       ),
     );
     return _decodeJson(res);
+  }
+
+  Future<void> checkSignupAvailability({
+    required String cin,
+    required String phone,
+    required String password,
+  }) async {
+    await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/auth/signup/check'),
+        headers: _headers(),
+        body: jsonEncode({
+          'cin': cin.trim(),
+          'phone': phone.trim(),
+          'password': password,
+        }),
+      ),
+    );
+  }
+
+  Future<void> _validateLocalImageFile(String localPath) async {
+    final file = File(localPath);
+    if (!await file.exists()) {
+      throw const SignaliApiException(
+        message: 'La photo capturée est introuvable sur l’appareil.',
+        statusCode: 400,
+        code: 'MISSING_LOCAL_FILE',
+      );
+    }
+    final byteLength = await file.length();
+    if (byteLength <= 0 || byteLength > maxImageBytes) {
+      throw const SignaliApiException(
+        message: 'Image invalide ou supérieure à 5 Mo.',
+        statusCode: 413,
+        code: 'INVALID_IMAGE_SIZE',
+      );
+    }
+    final lowerPath = localPath.toLowerCase();
+    final validExt = lowerPath.endsWith('.jpg') ||
+        lowerPath.endsWith('.jpeg') ||
+        lowerPath.endsWith('.png') ||
+        lowerPath.endsWith('.webp');
+    if (!validExt) {
+      throw const SignaliApiException(
+        message: 'Format d’image non autorisé (JPEG, PNG ou WebP requis).',
+        statusCode: 415,
+        code: 'UNSUPPORTED_IMAGE_EXTENSION',
+      );
+    }
+  }
+
+  Future<CinOcrExtractedData?> extractCinOcr({
+    required String rectoPath,
+    required String versoPath,
+  }) async {
+    await _validateLocalImageFile(rectoPath);
+    await _validateLocalImageFile(versoPath);
+
+    try {
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/auth/cin-ocr'),
+      );
+      request.headers.addAll(_headers(jsonBody: false));
+      request.files.add(await http.MultipartFile.fromPath('recto', rectoPath));
+      request.files.add(await http.MultipartFile.fromPath('verso', versoPath));
+
+      final streamed = await request.send().timeout(_requestTimeout);
+      final res = await http.Response.fromStream(streamed);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        return null;
+      }
+      final data = _decodeJson(res);
+      final ext = data['extracted'];
+      if (ext is Map<String, dynamic>) {
+        return CinOcrExtractedData.fromJson(ext);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<Map<String, dynamic>> verifyFirebaseKycProfile({
@@ -205,17 +292,103 @@ class SignaliApiService {
     required String cin,
     required PayoutChannel channel,
     required String destination,
+    String? firstName,
+    String? lastName,
+    String? birthDate,
+    String? birthPlace,
+    String? address,
+    String? cinRectoPath,
+    String? cinVersoPath,
+    String? password,
+    String? mode,
   }) async {
+    if (cinRectoPath != null && cinVersoPath != null) {
+      await _validateLocalImageFile(cinRectoPath);
+      await _validateLocalImageFile(cinVersoPath);
+
+      try {
+        final request = http.MultipartRequest(
+          'POST',
+          Uri.parse('$baseUrl/api/auth/firebase-kyc'),
+        );
+        request.headers.addAll(_headers(jsonBody: false));
+        request.fields['idToken'] = firebaseIdToken;
+        request.fields['fullName'] = fullName.trim().isEmpty ? 'Citoyen Vérifié' : fullName.trim();
+        request.fields['cin'] = cin.trim();
+        request.fields['payoutChannel'] = SignaliValidators.channelLabel(channel);
+        request.fields['payoutDestination'] = destination.replaceAll(RegExp(r'\s+'), '');
+        if (firstName != null) request.fields['firstName'] = firstName.trim();
+        if (lastName != null) request.fields['lastName'] = lastName.trim();
+        if (birthDate != null) request.fields['birthDate'] = birthDate.trim();
+        if (birthPlace != null) request.fields['birthPlace'] = birthPlace.trim();
+        if (address != null) request.fields['address'] = address.trim();
+        if (password != null && password.isNotEmpty) request.fields['password'] = password;
+        if (mode != null && mode.isNotEmpty) request.fields['mode'] = mode;
+        request.files.add(await http.MultipartFile.fromPath('cinRecto', cinRectoPath));
+        request.files.add(await http.MultipartFile.fromPath('cinVerso', cinVersoPath));
+
+        final streamed = await request.send().timeout(_requestTimeout);
+        final res = await http.Response.fromStream(streamed);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          _throwForResponse(res);
+        }
+        return _decodeJson(res);
+      } on SignaliApiException {
+        rethrow;
+      } on TimeoutException {
+        throw const SignaliApiException(
+          message: 'Délai dépassé lors de l’envoi sécurisé des photos CIN.',
+          statusCode: 408,
+          code: 'UPLOAD_TIMEOUT',
+        );
+      } on SocketException {
+        throw const SignaliApiException(
+          message: 'Serveur Signali inaccessible. Vérifiez votre connexion Internet.',
+          statusCode: 0,
+          code: 'NETWORK_UNREACHABLE',
+        );
+      }
+    }
+
+    final payload = <String, dynamic>{
+      'idToken': firebaseIdToken,
+      'fullName': fullName.trim().isEmpty ? 'Citoyen Vérifié' : fullName.trim(),
+      'cin': cin.trim(),
+      'payoutChannel': SignaliValidators.channelLabel(channel),
+      'payoutDestination': destination.replaceAll(RegExp(r'\s+'), ''),
+    };
+    if (firstName != null) payload['firstName'] = firstName.trim();
+    if (lastName != null) payload['lastName'] = lastName.trim();
+    if (birthDate != null) payload['birthDate'] = birthDate.trim();
+    if (birthPlace != null) payload['birthPlace'] = birthPlace.trim();
+    if (address != null) payload['address'] = address.trim();
+    if (password != null && password.isNotEmpty) {
+      payload['password'] = password;
+    }
+    if (mode != null && mode.isNotEmpty) {
+      payload['mode'] = mode;
+    }
     final res = await _send(
       () => _client.post(
         Uri.parse('$baseUrl/api/auth/firebase-kyc'),
         headers: _headers(),
+        body: jsonEncode(payload),
+      ),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<Map<String, dynamic>> loginCitizen({
+    required String identifier,
+    required String password,
+  }) async {
+    final res = await _send(
+      () => _client.post(
+        Uri.parse('$baseUrl/api/auth/login'),
+        headers: _headers(),
         body: jsonEncode({
-          'idToken': firebaseIdToken,
-          'fullName': fullName.trim().isEmpty ? 'Citoyen Vérifié' : fullName.trim(),
-          'cin': cin.trim(),
-          'payoutChannel': SignaliValidators.channelLabel(channel),
-          'payoutDestination': destination.replaceAll(RegExp(r'\s+'), ''),
+          'identifier': identifier.trim(),
+          'password': password,
         }),
       ),
     );
@@ -496,6 +669,7 @@ class SignaliStore extends ChangeNotifier {
     required String otpCode,
     required PayoutChannel channel,
     required String destination,
+    String? password,
   }) async {
     final data = await api.verifyKycProfile(
       fullName: fullName,
@@ -504,26 +678,9 @@ class SignaliStore extends ChangeNotifier {
       otpCode: otpCode,
       channel: channel,
       destination: destination,
+      password: password,
     );
-    citizenToken = (data['token'] ?? '').toString();
-    if (citizenToken == null || citizenToken!.isEmpty || data['user'] is! Map<String, dynamic>) {
-      throw const SignaliApiException(
-        message: 'Jeton citoyen manquant dans la réponse KYC.',
-        statusCode: 500,
-        code: 'MISSING_CITIZEN_TOKEN',
-      );
-    }
-    user = CitizenUser.fromJson(data['user'] as Map<String, dynamic>);
-    balanceTnd = (data['balanceTnd'] as num?)?.toDouble() ?? user!.balanceTnd;
-    reports = ((data['reports'] as List<dynamic>?) ?? <dynamic>[])
-        .whereType<Map<String, dynamic>>()
-        .map(CitizenReport.fromJson)
-        .toList();
-    withdrawals = ((data['withdrawals'] as List<dynamic>?) ?? <dynamic>[])
-        .whereType<Map<String, dynamic>>()
-        .map(WithdrawalRecord.fromJson)
-        .toList();
-    notifyListeners();
+    _applyAuthenticatedSession(data, fallbackError: 'Jeton citoyen manquant dans la réponse KYC.');
   }
 
   Future<void> completeFirebaseKyc({
@@ -532,6 +689,15 @@ class SignaliStore extends ChangeNotifier {
     required String cin,
     required PayoutChannel channel,
     required String destination,
+    String? firstName,
+    String? lastName,
+    String? birthDate,
+    String? birthPlace,
+    String? address,
+    String? cinRectoPath,
+    String? cinVersoPath,
+    String? password,
+    String? mode,
   }) async {
     final data = await api.verifyFirebaseKycProfile(
       firebaseIdToken: firebaseIdToken,
@@ -539,11 +705,38 @@ class SignaliStore extends ChangeNotifier {
       cin: cin,
       channel: channel,
       destination: destination,
+      firstName: firstName,
+      lastName: lastName,
+      birthDate: birthDate,
+      birthPlace: birthPlace,
+      address: address,
+      cinRectoPath: cinRectoPath,
+      cinVersoPath: cinVersoPath,
+      password: password,
+      mode: mode,
     );
+    _applyAuthenticatedSession(data, fallbackError: 'Jeton citoyen manquant après liaison Firebase.');
+  }
+
+  Future<void> loginCitizen({
+    required String identifier,
+    required String password,
+  }) async {
+    final data = await api.loginCitizen(
+      identifier: identifier,
+      password: password,
+    );
+    _applyAuthenticatedSession(data, fallbackError: 'Jeton citoyen manquant après connexion.');
+  }
+
+  void _applyAuthenticatedSession(
+    Map<String, dynamic> data, {
+    required String fallbackError,
+  }) {
     citizenToken = (data['token'] ?? '').toString();
     if (citizenToken == null || citizenToken!.isEmpty || data['user'] is! Map<String, dynamic>) {
-      throw const SignaliApiException(
-        message: 'Jeton citoyen manquant après liaison Firebase.',
+      throw SignaliApiException(
+        message: fallbackError,
         statusCode: 500,
         code: 'MISSING_CITIZEN_TOKEN',
       );
@@ -708,6 +901,7 @@ class SignaliStore extends ChangeNotifier {
     withdrawals = <WithdrawalRecord>[];
     stats = outcome.stats;
     await FirebasePhoneAuthService().signOut();
+    await BiometricAuthService().clearCredentials();
     notifyListeners();
     return outcome;
   }

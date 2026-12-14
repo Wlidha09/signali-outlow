@@ -26,12 +26,19 @@ export interface CitizenUser {
   id?: string;
   firebaseUid?: string;
   fullName: string;
+  firstName?: string;
+  lastName?: string;
+  birthDate?: string;
+  birthPlace?: string;
+  address?: string;
   cin: string;
   phone: string;
   trustScore: number;
   payoutChannel: PayoutChannel;
   payoutDestination: string;
   verified: boolean;
+  cinPhotosVerified?: boolean;
+  cinPhotosCapturedAt?: string;
 }
 
 export interface CitizenReport {

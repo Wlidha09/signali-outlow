@@ -107,7 +107,7 @@ class _SignaliRootShellState extends State<SignaliRootShell> {
           NavigationDestination(icon: Icon(Icons.account_balance_wallet_outlined), label: 'Accueil'),
           NavigationDestination(icon: Icon(Icons.camera_alt_outlined), label: 'Signaler'),
           NavigationDestination(icon: Icon(Icons.verified_user_outlined), label: 'Autorités'),
-          NavigationDestination(icon: Icon(Icons.badge_outlined), label: 'KYC'),
+          NavigationDestination(icon: Icon(Icons.badge_outlined), label: 'Compte'),
         ],
       ),
     );

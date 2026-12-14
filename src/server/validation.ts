@@ -28,6 +28,65 @@ export function isValidOtp(otp: string): boolean {
   return /^\d{6}$/.test(otp.trim());
 }
 
+export function isValidCitizenPassword(password: string): boolean {
+  return typeof password === 'string' && password.length >= 8 && password.length <= 128;
+}
+
+export function parseCitizenIdentifier(raw: string): {
+  valid: boolean;
+  cleaned: string;
+  cinCandidate?: string;
+  phoneCandidate?: string;
+  error?: string;
+} {
+  const compact = raw.replace(/[\s()-]/g, '').trim();
+  if (!compact) {
+    return {
+      valid: false,
+      cleaned: '',
+      error: 'Saisissez votre numéro CIN (8 chiffres) ou numéro de téléphone (+216...).',
+    };
+  }
+
+  if (compact.startsWith('00') || compact.startsWith('+')) {
+    const intl = compact.startsWith('00') ? `+${compact.slice(2)}` : compact;
+    if (!/^\+[1-9]\d{6,14}$/.test(intl)) {
+      return {
+        valid: false,
+        cleaned: compact,
+        error: 'Format téléphonique international invalide (ex. +216 22458910).',
+      };
+    }
+    if (intl.startsWith('+216')) {
+      const local = normalizePhone(intl);
+      if (!isValidTunisianPhone(local)) {
+        return {
+          valid: false,
+          cleaned: intl,
+          error: 'Numéro tunisien (+216) à 8 chiffres invalide.',
+        };
+      }
+      return { valid: true, cleaned: intl, phoneCandidate: local };
+    }
+    return { valid: true, cleaned: intl, phoneCandidate: intl };
+  }
+
+  if (/^\d{8}$/.test(compact)) {
+    return {
+      valid: true,
+      cleaned: compact,
+      cinCandidate: compact,
+      phoneCandidate: isValidTunisianPhone(compact) ? compact : undefined,
+    };
+  }
+
+  return {
+    valid: false,
+    cleaned: compact,
+    error: 'Identifiant invalide : entrez un N° CIN (8 chiffres) ou téléphone (+216...).',
+  };
+}
+
 export function normalizePlate(plate: string): string {
   return plate.trim().toUpperCase().replace(/\s+/g, ' ');
 }
@@ -153,3 +212,48 @@ export function computeFineSplit(totalFineTnd: number): {
     platformShareTnd,
   };
 }
+
+export interface KycIdentityFieldsInput {
+  lastName: string;
+  firstName: string;
+  birthDate: string;
+  birthPlace: string;
+  address: string;
+}
+
+export function validateKycProfileFields(raw: Partial<KycIdentityFieldsInput>): {
+  valid: boolean;
+  error?: string;
+  sanitized?: KycIdentityFieldsInput;
+} {
+  const clean = (v: unknown, max: number) =>
+    typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '';
+
+  const lastName = clean(raw.lastName, 60);
+  const firstName = clean(raw.firstName, 60);
+  const birthDate = clean(raw.birthDate, 32);
+  const birthPlace = clean(raw.birthPlace, 80);
+  const address = clean(raw.address, 180);
+
+  if (lastName.length < 2) {
+    return { valid: false, error: 'Le nom de famille (min. 2 caractères) est obligatoire.' };
+  }
+  if (firstName.length < 2) {
+    return { valid: false, error: 'Le prénom (min. 2 caractères) est obligatoire.' };
+  }
+  if (birthDate.length < 4 || !/\d/.test(birthDate)) {
+    return { valid: false, error: 'La date de naissance est obligatoire (ex. 14/05/1995).' };
+  }
+  if (birthPlace.length < 2) {
+    return { valid: false, error: 'Le lieu de naissance est obligatoire.' };
+  }
+  if (address.length < 4) {
+    return { valid: false, error: 'L’adresse complète (min. 4 caractères) est obligatoire.' };
+  }
+
+  return {
+    valid: true,
+    sanitized: { lastName, firstName, birthDate, birthPlace, address },
+  };
+}
+

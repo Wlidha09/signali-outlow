@@ -11,16 +11,29 @@ export interface AdminAccount {
   createdAt: string;
 }
 
+export interface StoredCinPhotos {
+  rectoFile: string;
+  versoFile: string;
+  capturedAt: string;
+}
+
 export interface StoredCitizen {
   id: string;
   firebaseUid?: string;
+  passwordHash?: string;
   fullName: string;
+  firstName?: string;
+  lastName?: string;
+  birthDate?: string;
+  birthPlace?: string;
+  address?: string;
   cin: string;
   phone: string;
   trustScore: number;
   payoutChannel: PayoutChannel;
   payoutDestination: string;
   verified: boolean;
+  cinPhotos?: StoredCinPhotos;
   balanceTnd: number;
   createdAt: string;
 }
@@ -95,6 +108,7 @@ export interface ResetResult {
 
 const DEFAULT_DB_PATH = path.resolve(process.cwd(), 'data', 'signali-db.json');
 const DEFAULT_UPLOAD_DIR = path.resolve(process.cwd(), 'uploads', 'evidence');
+const DEFAULT_KYC_DIR = path.resolve(process.cwd(), 'uploads', 'kyc-private');
 
 function createEmptyDatabase(): SignaliDatabase {
   return {
@@ -112,16 +126,23 @@ function createEmptyDatabase(): SignaliDatabase {
 export class SignaliStoreEngine {
   readonly dbPath: string;
   readonly uploadDir: string;
+  readonly kycDir: string;
 
-  constructor(options?: { dbPath?: string; uploadDir?: string }) {
+  constructor(options?: { dbPath?: string; uploadDir?: string; kycDir?: string }) {
     this.dbPath = options?.dbPath ? path.resolve(options.dbPath) : DEFAULT_DB_PATH;
     this.uploadDir = options?.uploadDir ? path.resolve(options.uploadDir) : DEFAULT_UPLOAD_DIR;
+    this.kycDir = options?.kycDir
+      ? path.resolve(options.kycDir)
+      : options?.uploadDir
+      ? path.resolve(path.dirname(options.uploadDir), 'kyc-private')
+      : DEFAULT_KYC_DIR;
     this.ensureDirectories();
   }
 
   private ensureDirectories(): void {
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.uploadDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.kycDir, { recursive: true, mode: 0o700 });
   }
 
   readDb(): SignaliDatabase {
@@ -176,6 +197,24 @@ export class SignaliStoreEngine {
     return target;
   }
 
+  saveKycCinPhoto(fileName: string, buffer: Buffer): string {
+    this.ensureDirectories();
+    const target = resolveConfinedPath(this.kycDir, fileName);
+    if (!target) {
+      throw new Error('Chemin de fichier CIN invalide');
+    }
+    fs.writeFileSync(target, buffer, { mode: 0o600 });
+    return path.basename(target);
+  }
+
+  readKycCinPhoto(fileName: string): string | null {
+    const target = resolveConfinedPath(this.kycDir, fileName);
+    if (!target || !fs.existsSync(target)) {
+      return null;
+    }
+    return target;
+  }
+
   /**
    * Purge toutes les données de test (utilisateurs citoyens, signalements, retraits,
    * défis OTP, journaux temporaires et médias téléversés) tout en préservant
@@ -185,13 +224,15 @@ export class SignaliStoreEngine {
     const current = this.readDb();
     let clearedMediaFiles = 0;
 
-    if (fs.existsSync(this.uploadDir)) {
-      const entries = fs.readdirSync(this.uploadDir);
-      for (const entry of entries) {
-        const resolved = resolveConfinedPath(this.uploadDir, entry);
-        if (resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
-          fs.unlinkSync(resolved);
-          clearedMediaFiles += 1;
+    for (const dir of [this.uploadDir, this.kycDir]) {
+      if (fs.existsSync(dir)) {
+        const entries = fs.readdirSync(dir);
+        for (const entry of entries) {
+          const resolved = resolveConfinedPath(dir, entry);
+          if (resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+            fs.unlinkSync(resolved);
+            clearedMediaFiles += 1;
+          }
         }
       }
     }

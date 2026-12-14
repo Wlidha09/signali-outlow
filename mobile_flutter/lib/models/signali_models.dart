@@ -112,24 +112,36 @@ class CitizenUser {
   final String id;
   final String? firebaseUid;
   final String fullName;
+  final String? firstName;
+  final String? lastName;
+  final String? birthDate;
+  final String? birthPlace;
+  final String? address;
   final String cin;
   final String phone;
   final int trustScore;
   final PayoutChannel payoutChannel;
   final String payoutDestination;
   final bool verified;
+  final bool cinPhotosVerified;
   final double balanceTnd;
 
   const CitizenUser({
     this.id = '',
     this.firebaseUid,
     required this.fullName,
+    this.firstName,
+    this.lastName,
+    this.birthDate,
+    this.birthPlace,
+    this.address,
     required this.cin,
     required this.phone,
     required this.trustScore,
     required this.payoutChannel,
     required this.payoutDestination,
     required this.verified,
+    this.cinPhotosVerified = false,
     this.balanceTnd = 0.0,
   });
 
@@ -138,12 +150,18 @@ class CitizenUser {
       id: (json['id'] ?? '').toString(),
       firebaseUid: json['firebaseUid']?.toString(),
       fullName: (json['fullName'] ?? 'Citoyen Vérifié').toString(),
+      firstName: json['firstName']?.toString(),
+      lastName: json['lastName']?.toString(),
+      birthDate: json['birthDate']?.toString(),
+      birthPlace: json['birthPlace']?.toString(),
+      address: json['address']?.toString(),
       cin: (json['cin'] ?? '').toString(),
       phone: (json['phone'] ?? '').toString(),
       trustScore: (json['trustScore'] as num?)?.toInt() ?? 85,
       payoutChannel: SignaliValidators.parseChannel((json['payoutChannel'] ?? 'D17').toString()),
       payoutDestination: (json['payoutDestination'] ?? '').toString(),
       verified: json['verified'] == true,
+      cinPhotosVerified: json['cinPhotosVerified'] == true,
       balanceTnd: (json['balanceTnd'] as num?)?.toDouble() ?? 0.0,
     );
   }
@@ -152,25 +170,145 @@ class CitizenUser {
     String? id,
     String? firebaseUid,
     String? fullName,
+    String? firstName,
+    String? lastName,
+    String? birthDate,
+    String? birthPlace,
+    String? address,
     String? cin,
     String? phone,
     int? trustScore,
     PayoutChannel? payoutChannel,
     String? payoutDestination,
     bool? verified,
+    bool? cinPhotosVerified,
     double? balanceTnd,
   }) {
     return CitizenUser(
       id: id ?? this.id,
       firebaseUid: firebaseUid ?? this.firebaseUid,
       fullName: fullName ?? this.fullName,
+      firstName: firstName ?? this.firstName,
+      lastName: lastName ?? this.lastName,
+      birthDate: birthDate ?? this.birthDate,
+      birthPlace: birthPlace ?? this.birthPlace,
+      address: address ?? this.address,
       cin: cin ?? this.cin,
       phone: phone ?? this.phone,
       trustScore: trustScore ?? this.trustScore,
       payoutChannel: payoutChannel ?? this.payoutChannel,
       payoutDestination: payoutDestination ?? this.payoutDestination,
       verified: verified ?? this.verified,
+      cinPhotosVerified: cinPhotosVerified ?? this.cinPhotosVerified,
       balanceTnd: balanceTnd ?? this.balanceTnd,
+    );
+  }
+}
+
+class CinOcrExtractedData {
+  final String cin;
+  final String lastName;
+  final String firstName;
+  final String birthDate;
+  final String birthPlace;
+  final String address;
+
+  const CinOcrExtractedData({
+    this.cin = '',
+    this.lastName = '',
+    this.firstName = '',
+    this.birthDate = '',
+    this.birthPlace = '',
+    this.address = '',
+  });
+
+  factory CinOcrExtractedData.fromJson(Map<String, dynamic> json) {
+    return CinOcrExtractedData(
+      cin: (json['cin'] ?? '').toString().trim(),
+      lastName: (json['lastName'] ?? '').toString().trim(),
+      firstName: (json['firstName'] ?? '').toString().trim(),
+      birthDate: (json['birthDate'] ?? '').toString().trim(),
+      birthPlace: (json['birthPlace'] ?? '').toString().trim(),
+      address: (json['address'] ?? '').toString().trim(),
+    );
+  }
+
+  int get nonEmptyFieldCount {
+    var count = 0;
+    if (cin.isNotEmpty) count++;
+    if (lastName.isNotEmpty) count++;
+    if (firstName.isNotEmpty) count++;
+    if (birthDate.isNotEmpty) count++;
+    if (birthPlace.isNotEmpty) count++;
+    if (address.isNotEmpty) count++;
+    return count;
+  }
+}
+
+class CinOcrParser {
+  static String _normalizeArabicDigits(String input) {
+    const map = <String, String>{
+      '٠': '0',
+      '١': '1',
+      '٢': '2',
+      '٣': '3',
+      '٤': '4',
+      '٥': '5',
+      '٦': '6',
+      '٧': '7',
+      '٨': '8',
+      '٩': '9',
+    };
+    final sb = StringBuffer();
+    for (final rune in input.runes) {
+      final ch = String.fromCharCode(rune);
+      sb.write(map[ch] ?? ch);
+    }
+    return sb.toString();
+  }
+
+  static CinOcrExtractedData parseFromRawText({
+    required String rectoText,
+    required String versoText,
+  }) {
+    final normalizedRecto = _normalizeArabicDigits(rectoText);
+    final normalizedVerso = _normalizeArabicDigits(versoText);
+    final combined = '$normalizedRecto\n$normalizedVerso';
+
+    final cinMatch = RegExp(r'\b(\d{8})\b').firstMatch(normalizedRecto) ??
+        RegExp(r'\b(\d{8})\b').firstMatch(combined);
+    final dateMatch = RegExp(r'\b(\d{2}[\/\-]\d{2}[\/\-]\d{4})\b').firstMatch(combined);
+
+    String extractLabeled(RegExp pattern, String source) {
+      final m = pattern.firstMatch(source);
+      if (m == null || m.groupCount < 1) return '';
+      return (m.group(1) ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+    }
+
+    final lastName = extractLabeled(
+      RegExp(r'(?:Nom|اللقب)\s*[:\-]?\s*([^\n]+)', caseSensitive: false),
+      normalizedRecto,
+    );
+    final firstName = extractLabeled(
+      RegExp(r'(?:Pr[eé]nom|الاسم)\s*[:\-]?\s*([^\n]+)', caseSensitive: false),
+      normalizedRecto,
+    );
+    final birthPlace = extractLabeled(
+      RegExp(r'(?:Lieu de naissance|N[eé] [àa]|مكان الولادة)\s*[:\-]?\s*([^\n]+)', caseSensitive: false),
+      combined,
+    );
+    final address = extractLabeled(
+      RegExp(r'(?:Adresse|العنوان)\s*[:\-]?\s*([^\n]+)', caseSensitive: false),
+      normalizedVerso,
+    );
+
+    return CinOcrExtractedData(
+      cin: cinMatch?.group(1) ?? '',
+      lastName: lastName,
+      firstName: firstName,
+      birthDate: (dateMatch?.group(1) ?? '').replaceAll('-', '/'),
+      birthPlace: birthPlace,
+      address: address,
     );
   }
 }
@@ -348,6 +486,22 @@ class SignaliValidators {
   static bool isValidTunisianPhone(String phone) =>
       RegExp(r'^[24579]\d{7}$').hasMatch(normalizePhone(phone));
 
+  static bool isValidCitizenIdentifier(String raw) {
+    final compact = raw.replaceAll(RegExp(r'[\s()-]'), '').trim();
+    if (compact.isEmpty) return false;
+    if (compact.startsWith('00') || compact.startsWith('+')) {
+      final intl = compact.startsWith('00') ? '+${compact.substring(2)}' : compact;
+      if (intl.startsWith('+216')) {
+        return isValidTunisianPhone(intl);
+      }
+      return isValidInternationalPhone(intl);
+    }
+    return isValidCin(compact) || isValidTunisianPhone(compact);
+  }
+
+  static bool isValidPassword(String password) =>
+      password.length >= 8 && password.length <= 128;
+
   static bool isValidOtp(String otp) => RegExp(r'^\d{6}$').hasMatch(otp.trim());
 
   static String normalizePlate(String plate) =>
@@ -431,6 +585,35 @@ class SignaliValidators {
       default:
         return ReportStatus.enAttente;
     }
+  }
+
+  static String? validateKycIdentityFields({
+    required String cin,
+    required String lastName,
+    required String firstName,
+    required String birthDate,
+    required String birthPlace,
+    required String address,
+  }) {
+    if (!isValidCin(cin)) {
+      return 'Le numéro CIN tunisien doit contenir exactement 8 chiffres.';
+    }
+    if (lastName.trim().length < 2) {
+      return 'Le nom de famille (min. 2 caractères) est obligatoire.';
+    }
+    if (firstName.trim().length < 2) {
+      return 'Le prénom (min. 2 caractères) est obligatoire.';
+    }
+    if (birthDate.trim().length < 4 || !RegExp(r'\d').hasMatch(birthDate)) {
+      return 'La date de naissance est obligatoire (ex. 14/05/1995).';
+    }
+    if (birthPlace.trim().length < 2) {
+      return 'Le lieu de naissance est obligatoire.';
+    }
+    if (address.trim().length < 4) {
+      return 'L’adresse complète (min. 4 caractères) est obligatoire.';
+    }
+    return null;
   }
 
   static WithdrawalStatus parseWithdrawalStatus(String raw) {

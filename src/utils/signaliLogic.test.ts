@@ -7,6 +7,8 @@ import {
   createSubmittedReport,
   rejectReportByAuthority,
   requiresLicensePlate,
+  validateCitizenIdentifier,
+  validateCitizenPassword,
   validateGpsCoords,
   validateOtpCode,
   validatePayoutDestination,
@@ -43,6 +45,17 @@ test('Code OTP exige 6 chiffres', () => {
   assert.equal(validateOtpCode('123456').valid, true);
   assert.equal(validateOtpCode('12345').valid, false);
   assert.equal(validateOtpCode('12345A').valid, false);
+});
+
+test('Identifiant unique de connexion accepte CIN (8 chiffres) ou téléphone (+216...)', () => {
+  assert.equal(validateCitizenIdentifier('09481234').valid, true);
+  assert.equal(validateCitizenIdentifier('+216 22 458 910').valid, true);
+  assert.equal(validateCitizenIdentifier('0021622458910').valid, true);
+  assert.equal(validateCitizenIdentifier('22458910').valid, true);
+  assert.equal(validateCitizenIdentifier('1234').valid, false);
+  assert.equal(validateCitizenIdentifier('+216 12345678').valid, false);
+  assert.equal(validateCitizenPassword('Signali2026!').valid, true);
+  assert.equal(validateCitizenPassword('short').valid, false);
 });
 
 test('Le matricule est requis uniquement pour Circulation & Stationnement', () => {

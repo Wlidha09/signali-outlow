@@ -119,6 +119,74 @@ export function validateOtpCode(otp: string): { valid: boolean; error?: string }
   return { valid: true };
 }
 
+export function validateCitizenIdentifier(raw: string): {
+  valid: boolean;
+  kind?: 'cin' | 'phone';
+  cleaned?: string;
+  error?: string;
+} {
+  const compact = raw.replace(/[\s()-]/g, '').trim();
+  if (!compact) {
+    return {
+      valid: false,
+      error: 'Saisissez votre N° CIN (8 chiffres) ou téléphone (+216...).',
+    };
+  }
+
+  if (compact.startsWith('00') || compact.startsWith('+')) {
+    const intl = compact.startsWith('00') ? `+${compact.slice(2)}` : compact;
+    if (!/^\+[1-9]\d{6,14}$/.test(intl)) {
+      return {
+        valid: false,
+        error: 'Numéro international invalide (ex. +216 22458910).',
+      };
+    }
+    if (intl.startsWith('+216')) {
+      const local = intl.slice(4);
+      if (!/^[24579]\d{7}$/.test(local)) {
+        return {
+          valid: false,
+          error: 'Numéro tunisien (+216) à 8 chiffres invalide.',
+        };
+      }
+      return { valid: true, kind: 'phone', cleaned: local };
+    }
+    return { valid: true, kind: 'phone', cleaned: intl };
+  }
+
+  if (/^\d{8}$/.test(compact)) {
+    return {
+      valid: true,
+      kind: /^[24579]\d{7}$/.test(compact) ? 'phone' : 'cin',
+      cleaned: compact,
+    };
+  }
+
+  return {
+    valid: false,
+    error: 'Identifiant invalide : saisissez 8 chiffres (CIN) ou un numéro (+216...).',
+  };
+}
+
+export function validateCitizenPassword(password: string): {
+  valid: boolean;
+  error?: string;
+} {
+  if (!password || password.length < 8) {
+    return {
+      valid: false,
+      error: 'Le mot de passe doit contenir au moins 8 caractères.',
+    };
+  }
+  if (password.length > 128) {
+    return {
+      valid: false,
+      error: 'Le mot de passe ne doit pas dépasser 128 caractères.',
+    };
+  }
+  return { valid: true };
+}
+
 export function normalizeTunisianPlate(plate: string): string {
   return plate.trim().toUpperCase().replace(/\s+/g, ' ');
 }

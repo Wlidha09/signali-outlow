@@ -120,6 +120,7 @@ export const signaliApi = {
     payoutChannel: PayoutChannel;
     payoutDestination: string;
     fullName?: string;
+    password?: string;
   }): Promise<{
     token: string;
     user: CitizenUser;
@@ -133,12 +134,55 @@ export const signaliApi = {
     });
   },
 
+  checkSignupAvailability(params: {
+    cin: string;
+    phone: string;
+    password: string;
+  }): Promise<{ available: boolean }> {
+    return requestJson('/api/auth/signup/check', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+  },
+
+  extractCinOcr(
+    rectoBlob: Blob,
+    versoBlob: Blob
+  ): Promise<{
+    extracted: {
+      cin: string;
+      lastName: string;
+      firstName: string;
+      birthDate: string;
+      birthPlace: string;
+      address: string;
+    };
+    source: string;
+  }> {
+    const form = new FormData();
+    form.append('recto', rectoBlob, 'cin-recto.jpg');
+    form.append('verso', versoBlob, 'cin-verso.jpg');
+    return requestJson('/api/auth/cin-ocr', {
+      method: 'POST',
+      body: form,
+    });
+  },
+
   verifyFirebaseKyc(params: {
     idToken: string;
     cin: string;
     payoutChannel: PayoutChannel;
     payoutDestination: string;
     fullName?: string;
+    firstName?: string;
+    lastName?: string;
+    birthDate?: string;
+    birthPlace?: string;
+    address?: string;
+    cinRectoBlob?: Blob;
+    cinVersoBlob?: Blob;
+    password?: string;
+    mode?: 'signup' | 'update';
   }): Promise<{
     token: string;
     user: CitizenUser;
@@ -146,7 +190,44 @@ export const signaliApi = {
     reports: CitizenReport[];
     withdrawals: WithdrawalRecord[];
   }> {
+    if (params.cinRectoBlob && params.cinVersoBlob) {
+      const form = new FormData();
+      form.append('idToken', params.idToken);
+      form.append('cin', params.cin);
+      form.append('payoutChannel', params.payoutChannel);
+      form.append('payoutDestination', params.payoutDestination);
+      if (params.fullName) form.append('fullName', params.fullName);
+      if (params.firstName !== undefined) form.append('firstName', params.firstName);
+      if (params.lastName !== undefined) form.append('lastName', params.lastName);
+      if (params.birthDate !== undefined) form.append('birthDate', params.birthDate);
+      if (params.birthPlace !== undefined) form.append('birthPlace', params.birthPlace);
+      if (params.address !== undefined) form.append('address', params.address);
+      if (params.password) form.append('password', params.password);
+      if (params.mode) form.append('mode', params.mode);
+      form.append('cinRecto', params.cinRectoBlob, 'cin-recto.jpg');
+      form.append('cinVerso', params.cinVersoBlob, 'cin-verso.jpg');
+
+      return requestJson('/api/auth/firebase-kyc', {
+        method: 'POST',
+        body: form,
+      });
+    }
+
+    const { cinRectoBlob: _r, cinVersoBlob: _v, ...jsonPayload } = params;
     return requestJson('/api/auth/firebase-kyc', {
+      method: 'POST',
+      body: JSON.stringify(jsonPayload),
+    });
+  },
+
+  loginCitizen(params: { identifier: string; password: string }): Promise<{
+    token: string;
+    user: CitizenUser;
+    balanceTnd: number;
+    reports: CitizenReport[];
+    withdrawals: WithdrawalRecord[];
+  }> {
+    return requestJson('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify(params),
     });

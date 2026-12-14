@@ -31,6 +31,12 @@ void main() {
       'verified': true,
     });
     expect(user.firebaseUid, 'fb-uid-123');
+    expect(SignaliValidators.isValidCitizenIdentifier('09481234'), isTrue);
+    expect(SignaliValidators.isValidCitizenIdentifier('+216 22458910'), isTrue);
+    expect(SignaliValidators.isValidCitizenIdentifier('22458910'), isTrue);
+    expect(SignaliValidators.isValidCitizenIdentifier('1234'), isFalse);
+    expect(SignaliValidators.isValidPassword('Signali2026!'), isTrue);
+    expect(SignaliValidators.isValidPassword('1234567'), isFalse);
   });
 
   test('Matricule requis uniquement pour Circulation & Stationnement', () {
@@ -46,5 +52,41 @@ void main() {
     expect(store.balanceTnd, 0.0);
     expect(store.reports, isEmpty);
     expect(store.withdrawals, isEmpty);
+  });
+
+  test('OCR CIN parser et validation champs identité KYC', () {
+    final parsed = CinOcrParser.parseFromRawText(
+      rectoText: 'CIN: ٠٩٤٨١٢٣٤\nNom: Ben Salem\nPrénom: Amira\n14/05/1995\nLieu de naissance: Tunis',
+      versoText: 'Adresse: 14 Avenue de la Liberté, 1002 Tunis',
+    );
+    expect(parsed.cin, '09481234');
+    expect(parsed.lastName, 'Ben Salem');
+    expect(parsed.firstName, 'Amira');
+    expect(parsed.birthDate, '14/05/1995');
+    expect(parsed.birthPlace, 'Tunis');
+    expect(parsed.address, '14 Avenue de la Liberté, 1002 Tunis');
+
+    expect(
+      SignaliValidators.validateKycIdentityFields(
+        cin: parsed.cin,
+        lastName: parsed.lastName,
+        firstName: parsed.firstName,
+        birthDate: parsed.birthDate,
+        birthPlace: parsed.birthPlace,
+        address: parsed.address,
+      ),
+      isNull,
+    );
+    expect(
+      SignaliValidators.validateKycIdentityFields(
+        cin: '09481234',
+        lastName: 'B',
+        firstName: 'Amira',
+        birthDate: '14/05/1995',
+        birthPlace: 'Tunis',
+        address: '14 Avenue de la Liberté',
+      ),
+      isNotNull,
+    );
   });
 }

@@ -99,7 +99,17 @@ export default function App() {
     setReports(payload.reports);
     setWithdrawals(payload.withdrawals);
     setSection('accueil');
-    showToast(`Identité CIN vérifiée · Canal ${payload.user.payoutChannel} configuré`);
+    showToast(`Session activée · CIN •••• ${payload.user.cin.slice(-4)} (${payload.user.payoutChannel})`);
+  };
+
+  const handleCitizenSignOut = () => {
+    setCitizenToken(null);
+    setUser(null);
+    setBalanceTnd(0);
+    setReports([]);
+    setWithdrawals([]);
+    void signOutFirebaseWeb();
+    showToast('Vous êtes déconnecté de votre compte Signali');
   };
 
   const navItems: Array<{ id: AppSection; label: string }> = [
@@ -166,7 +176,7 @@ export default function App() {
               }`}
             >
               <ShieldCheck size={14} aria-hidden="true" />
-              <span>Vérification KYC</span>
+              <span>{user ? 'Profil KYC' : 'Connexion / KYC'}</span>
             </button>
           </div>
         </div>
@@ -248,6 +258,7 @@ export default function App() {
           <KycAuthScreen
             initialUser={user}
             onCompleteAuth={handleCompleteKyc}
+            onSignOut={handleCitizenSignOut}
             onBackToHome={() => navigateToSection('accueil')}
           />
         )}
