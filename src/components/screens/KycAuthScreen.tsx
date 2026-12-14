@@ -11,8 +11,8 @@ import {
   Smartphone,
   UserPlus,
 } from 'lucide-react';
+import { FirestoreAppError, firestoreRepository } from '../../services/firestoreRepository';
 import type { CitizenReport, CitizenUser, PayoutChannel, WithdrawalRecord } from '../../types/signali';
-import { ApiError, signaliApi } from '../../utils/apiClient';
 import {
   clearRecaptchaVerifier,
   confirmFirebasePhoneOtp,
@@ -64,12 +64,16 @@ export function KycAuthScreen({
 
   const [authTab, setAuthTab] = useState<AuthTab>(initialUser ? 'signup' : 'login');
 
-  // État Connexion (CIN ou téléphone + mot de passe)
+  // État Connexion (CIN ou téléphone + mot de passe + vérification SMS si nouvel appareil)
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [loginNeedsPhoneChallenge, setLoginNeedsPhoneChallenge] = useState(false);
+  const [loginPhoneInput, setLoginPhoneInput] = useState('');
+  const [loginConfirmation, setLoginConfirmation] = useState<ConfirmationResult | null>(null);
+  const [loginOtpCode, setLoginOtpCode] = useState('');
 
-  // État Inscription (Identité + Mot de passe + OTP + Canal de versement)
+  // État Inscription (Identité + Mot de passe + OTP + CIN Recto/Verso + Canal)
   const [step, setStep] = useState<SignupStep>('identity');
   const [fullName, setFullName] = useState(initialUser?.fullName ?? '');
   const [cin, setCin] = useState(initialUser?.cin ?? '');
@@ -83,7 +87,8 @@ export function KycAuthScreen({
   const [destination, setDestination] = useState(initialUser?.payoutDestination ?? '');
 
   const [firebaseConfirmation, setFirebaseConfirmation] = useState<ConfirmationResult | null>(null);
-  const [firebaseIdToken, setFirebaseIdToken] = useState<string | null>(null);
+  const [verifiedUid, setVerifiedUid] = useState<string | null>(initialUser?.uid ?? null);
+  const [verifiedPhone, setVerifiedPhone] = useState<string>(initialUser?.phone ?? '');
   const [resendSeconds, setResendSeconds] = useState(0);
   const [sandboxOtpNotice, setSandboxOtpNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -109,10 +114,70 @@ export function KycAuthScreen({
   const switchAuthTab = (tab: AuthTab) => {
     setAuthTab(tab);
     setError(null);
+    setLoginNeedsPhoneChallenge(false);
+    setLoginConfirmation(null);
+    setLoginOtpCode('');
+  };
+
+  const handleSendLoginSms = async (rawPhone: string) => {
+    const intlPhone = formatInternationalPhone(rawPhone, '+216');
+    if (!/^\+[1-9]\d{6,14}$/.test(intlPhone)) {
+      setError('Saisissez un numéro de téléphone international valide (ex. +216 22458910).');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const confirmation = await sendFirebasePhoneOtp(intlPhone, recaptchaContainerId);
+      setLoginPhoneInput(intlPhone);
+      setLoginConfirmation(confirmation);
+      setLoginOtpCode('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erreur d’envoi du SMS Firebase.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmLoginSms = async () => {
+    if (!loginConfirmation) {
+      setError('Demandez d’abord l’envoi du code SMS.');
+      return;
+    }
+    const otpCheck = validateOtpCode(loginOtpCode);
+    if (!otpCheck.valid) {
+      setError(otpCheck.error ?? 'Code OTP à 6 chiffres invalide.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      await confirmFirebasePhoneOtp(loginConfirmation, loginOtpCode);
+      const res = await firestoreRepository.loginCitizenWithFirestore({
+        identifier: loginIdentifier.trim(),
+        password: loginPassword,
+      });
+      onCompleteAuth({
+        token: res.user.uid ?? res.user.id ?? '',
+        user: res.user,
+        balanceTnd: res.balanceTnd,
+        reports: res.reports,
+        withdrawals: res.withdrawals,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Connexion Firestore refusée.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loginNeedsPhoneChallenge && loginConfirmation) {
+      await handleConfirmLoginSms();
+      return;
+    }
+
     const idCheck = validateCitizenIdentifier(loginIdentifier);
     if (!idCheck.valid) {
       setError(idCheck.error ?? 'Identifiant invalide.');
@@ -127,17 +192,37 @@ export function KycAuthScreen({
     setLoading(true);
     setError(null);
     try {
-      const response = await signaliApi.loginCitizen({
+      const res = await firestoreRepository.loginCitizenWithFirestore({
         identifier: loginIdentifier.trim(),
         password: loginPassword,
       });
-      onCompleteAuth(response);
+      onCompleteAuth({
+        token: res.user.uid ?? res.user.id ?? '',
+        user: res.user,
+        balanceTnd: res.balanceTnd,
+        reports: res.reports,
+        withdrawals: res.withdrawals,
+      });
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : 'Impossible de vérifier vos identifiants pour le moment.'
-      );
+      if (err instanceof FirestoreAppError && err.code === 'NEEDS_FIREBASE_PHONE_AUTH') {
+        setLoginNeedsPhoneChallenge(true);
+        if (idCheck.kind === 'phone' && idCheck.cleaned) {
+          const intlPhone = formatInternationalPhone(idCheck.cleaned, countryCode);
+          setLoginPhoneInput(intlPhone);
+          setLoading(false);
+          await handleSendLoginSms(intlPhone);
+          return;
+        }
+        setError(
+          'Pour déverrouiller votre profil Firestore sur cet appareil, confirmez votre numéro de téléphone (+216...) par SMS Firebase.'
+        );
+      } else {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Impossible de vérifier vos identifiants dans Firestore pour le moment.'
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -175,39 +260,32 @@ export function KycAuthScreen({
 
     setLoading(true);
     setError(null);
-    setFirebaseIdToken(null);
+    setVerifiedUid(null);
 
     try {
       if (!initialUser) {
-        await signaliApi.checkSignupAvailability({
-          cin,
-          phone: intlPhone,
-          password: signupPassword,
-        });
+        await firestoreRepository.checkSignupAvailability(cin, intlPhone);
       }
 
       if (!firebaseWebActive) {
-        setError(
-          'Firebase Phone Auth Web est obligatoire pour l’étape 2 (renseignez VITE_FIREBASE_*).'
-        );
+        setError('Configuration Firebase absente (firebase-applet-config.json).');
         return;
       }
 
       const confirmation = await sendFirebasePhoneOtp(intlPhone, recaptchaContainerId);
       setFirebaseConfirmation(confirmation);
+      setVerifiedPhone(intlPhone);
       setSandboxOtpNotice(`SMS Firebase envoyé au ${intlPhone} (vérification reCAPTCHA validée).`);
       setOtpDigits(['', '', '', '', '', '']);
       setResendSeconds(60);
       setStep('otp');
       setTimeout(() => otpRefs.current[0]?.focus(), 60);
     } catch (err) {
-      if (err instanceof ApiError) {
-        setError(err.message);
-      } else if (err instanceof Error) {
-        setError(err.message);
-      } else {
-        setError('Erreur lors de la vérification ou de l’envoi du SMS OTP.');
-      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erreur lors de la vérification Firestore ou de l’envoi du SMS OTP.'
+      );
     } finally {
       setLoading(false);
     }
@@ -264,7 +342,10 @@ export function KycAuthScreen({
     setLoading(true);
     try {
       const verified = await confirmFirebasePhoneOtp(firebaseConfirmation, code);
-      setFirebaseIdToken(verified.idToken);
+      setVerifiedUid(verified.uid);
+      if (verified.phoneNumber) {
+        setVerifiedPhone(verified.phoneNumber);
+      }
       if (!destination && channel !== 'RIB') {
         setDestination(phone.replace(/\D/g, '').slice(-8));
       }
@@ -277,7 +358,7 @@ export function KycAuthScreen({
   };
 
   const handleFinishStep3 = async (payload: KycCinSubmitPayload) => {
-    if (!firebaseIdToken) {
+    if (!verifiedUid) {
       setError('Validez d’abord votre code SMS OTP à 6 chiffres via Firebase.');
       setStep('otp');
       return;
@@ -286,26 +367,33 @@ export function KycAuthScreen({
     setLoading(true);
     setError(null);
     try {
-      const response = await signaliApi.verifyFirebaseKyc({
-        idToken: firebaseIdToken,
-        fullName: `${payload.firstName} ${payload.lastName}`.trim(),
+      const response = await firestoreRepository.completeCitizenSignup({
+        uid: verifiedUid,
+        phone: verifiedPhone || formatInternationalPhone(phone, countryCode),
+        cin: payload.cin,
         firstName: payload.firstName,
         lastName: payload.lastName,
         birthDate: payload.birthDate,
         birthPlace: payload.birthPlace,
         address: payload.address,
-        cin: payload.cin,
         password: signupPassword,
         payoutChannel: payload.payoutChannel,
         payoutDestination: payload.payoutDestination,
         cinRectoBlob: payload.cinRectoBlob,
         cinVersoBlob: payload.cinVersoBlob,
-        mode: initialUser ? 'update' : 'signup',
       });
-      onCompleteAuth(response);
+      onCompleteAuth({
+        token: response.user.uid ?? response.user.id ?? '',
+        user: response.user,
+        balanceTnd: response.balanceTnd,
+        reports: response.reports,
+        withdrawals: response.withdrawals,
+      });
     } catch (err) {
       setError(
-        err instanceof ApiError ? err.message : 'Échec de validation KYC sur le serveur.'
+        err instanceof Error
+          ? err.message
+          : 'Échec de l’enregistrement Firestore / Firebase Storage.'
       );
     } finally {
       setLoading(false);
@@ -323,7 +411,7 @@ export function KycAuthScreen({
             Espace Citoyen · Connexion &amp; Inscription KYC
           </h1>
           <p className="text-sm text-slate-600">
-            Connectez-vous avec votre CIN ou téléphone (+216), ou activez un nouveau profil Signali.
+            Connectez-vous avec votre CIN ou téléphone (+216), ou activez un nouveau profil dans Cloud Firestore.
           </p>
         </div>
 
@@ -336,8 +424,8 @@ export function KycAuthScreen({
             }`}
           >
             {firebaseWebActive
-              ? 'Firebase Phone Auth Web actif'
-              : 'Firebase Web : renseignez VITE_FIREBASE_*'}
+              ? 'Cloud Firestore & Storage actifs'
+              : 'Configuration Firebase requise'}
           </span>
 
           {initialUser && onSignOut && (
@@ -427,6 +515,8 @@ export function KycAuthScreen({
                     value={loginIdentifier}
                     onChange={(e) => {
                       setLoginIdentifier(e.target.value);
+                      setLoginNeedsPhoneChallenge(false);
+                      setLoginConfirmation(null);
                       setError(null);
                     }}
                     placeholder="09481234 ou +216 22458910"
@@ -467,6 +557,69 @@ export function KycAuthScreen({
                   </div>
                 </div>
               </div>
+
+              {loginNeedsPhoneChallenge && (
+                <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200 p-4 space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-bold text-[#0F172A]">
+                    <Smartphone size={16} className="text-[#059669]" aria-hidden="true" />
+                    <span>Vérification SMS Firebase (nouvel appareil)</span>
+                  </div>
+
+                  {!loginConfirmation ? (
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="tel"
+                        aria-label="Téléphone associé à votre CIN"
+                        value={loginPhoneInput}
+                        onChange={(e) => {
+                          setLoginPhoneInput(e.target.value);
+                          setError(null);
+                        }}
+                        placeholder="+216 22458910"
+                        className="flex-1 h-11 px-3.5 rounded-xl bg-white border border-slate-300 font-mono text-sm font-bold text-[#0F172A]"
+                      />
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => void handleSendLoginSms(loginPhoneInput)}
+                        className="min-h-[44px] px-4 rounded-xl bg-[#0F172A] hover:bg-[#1E293B] text-white text-xs font-bold whitespace-nowrap"
+                      >
+                        Envoyer le code SMS
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <p className="text-xs text-slate-600">
+                        Code SMS envoyé au{' '}
+                        <span className="font-mono font-bold text-[#0F172A]">{loginPhoneInput}</span>
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          aria-label="Code SMS à 6 chiffres"
+                          value={loginOtpCode}
+                          onChange={(e) => {
+                            setLoginOtpCode(e.target.value.replace(/\D/g, ''));
+                            setError(null);
+                          }}
+                          placeholder="Code à 6 chiffres"
+                          className="flex-1 h-11 px-3.5 rounded-xl bg-white border border-slate-300 font-mono text-base font-bold tracking-widest text-[#0F172A]"
+                        />
+                        <button
+                          type="button"
+                          disabled={loading}
+                          onClick={() => void handleConfirmLoginSms()}
+                          className="min-h-[44px] px-4 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-xs font-bold whitespace-nowrap"
+                        >
+                          Valider et ouvrir la session
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {error && (
                 <p
@@ -652,11 +805,7 @@ export function KycAuthScreen({
                     className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
                   >
                     <span>
-                      {loading
-                        ? 'Envoi du code SMS...'
-                        : firebaseWebActive
-                        ? 'Envoyer le code SMS via Firebase'
-                        : 'Envoyer le code OTP par SMS'}
+                      {loading ? 'Vérification & envoi SMS...' : 'Envoyer le code SMS via Firebase'}
                     </span>
                     <ArrowRight size={17} aria-hidden="true" />
                   </button>
@@ -792,12 +941,12 @@ export function KycAuthScreen({
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-600">Connexion rapide</span>
-              <span className="font-semibold text-[#0F172A]">CIN ou Tél (+216) + Mot de passe</span>
+              <span className="text-slate-600">Stockage profil</span>
+              <span className="font-semibold text-[#0F172A]">Cloud Firestore (users/{'{uid}'})</span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-600">Vérification SMS</span>
-              <span className="font-semibold text-[#0F172A]">Firebase Phone Auth</span>
+              <span className="text-slate-600">Photos CIN (Recto / Verso)</span>
+              <span className="font-semibold text-[#0F172A]">Firebase Storage protégé</span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-slate-600">Part citoyenne garantie</span>
@@ -808,14 +957,14 @@ export function KycAuthScreen({
           <div className="flex items-start gap-2.5 text-xs text-slate-600 leading-relaxed">
             <Lock size={16} className="text-[#059669] shrink-0 mt-0.5" aria-hidden="true" />
             <p>
-              Votre numéro CIN et votre mot de passe haché sont protégés côté serveur pour sécuriser vos signalements et vos retraits D17, Flouci ou RIB.
+              Votre mot de passe (PBKDF2-SHA256), vos documents CIN dans Firebase Storage et votre profil Firestore sont protégés par des règles d’accès strictes par propriétaire.
             </p>
           </div>
 
           <div className="flex items-start gap-2.5 text-xs text-slate-600 leading-relaxed">
             <ShieldCheck size={16} className="text-[#0F172A] shrink-0 mt-0.5" aria-hidden="true" />
             <p>
-              Chaque dossier soumis exige une capture photo en direct sans accès galerie, horodatée et géolocalisée.
+              Chaque dossier soumis exige une capture caméra en direct (photo ou vidéo) sans accès galerie, horodatée et géolocalisée.
             </p>
           </div>
         </aside>

@@ -1,12 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowUpRight, CheckCircle2, Clock, ShieldCheck, Wallet, XCircle } from 'lucide-react';
+import { firestoreRepository } from '../../services/firestoreRepository';
 import type {
   CitizenUser,
   PayoutChannel,
   WithdrawalRecord,
   WithdrawalStatus,
 } from '../../types/signali';
-import { ApiError, signaliApi } from '../../utils/apiClient';
 import {
   MIN_WITHDRAWAL_TND,
   formatTnd,
@@ -37,6 +37,11 @@ export function PortefeuilleScreen({
   const [destination, setDestination] = useState(user?.payoutDestination ?? '');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (user?.payoutChannel) setChannel(user.payoutChannel);
+    if (user?.payoutDestination) setDestination(user.payoutDestination);
+  }, [user?.payoutChannel, user?.payoutDestination]);
 
   if (!user || !citizenToken) {
     return (
@@ -99,14 +104,16 @@ export function PortefeuilleScreen({
     setLoading(true);
     setError(null);
     try {
-      const res = await signaliApi.requestWithdrawal(citizenToken, {
+      const res = await firestoreRepository.requestWithdrawal({
+        uid: citizenToken,
+        currentBalanceTnd: balanceTnd,
         amountTnd: numericAmount,
         channel,
         destination,
       });
       onWithdrawalSuccess(res.newBalanceTnd, res.record);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Échec de la demande de retrait.');
+      setError(err instanceof Error ? err.message : 'Échec de la demande de retrait.');
     } finally {
       setLoading(false);
     }
@@ -167,7 +174,7 @@ export function PortefeuilleScreen({
                     aria-checked={active}
                     onClick={() => {
                       setChannel(option);
-                      setDestination(option === 'RIB' ? '' : user.phone);
+                      setDestination(option === 'RIB' ? '' : user.phone.replace(/\D/g, '').slice(-8));
                       setError(null);
                     }}
                     className={`min-h-[46px] rounded-xl text-sm font-bold transition-colors ${

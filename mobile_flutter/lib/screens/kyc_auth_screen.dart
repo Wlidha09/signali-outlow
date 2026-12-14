@@ -45,14 +45,19 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
   // Contrôleurs Connexion
   final TextEditingController _loginIdentifierController = TextEditingController();
   final TextEditingController _loginPasswordController = TextEditingController();
+  final TextEditingController _loginPhoneController = TextEditingController();
+  final TextEditingController _loginOtpController = TextEditingController();
   bool _obscureLoginPassword = true;
+  bool _needsLoginPhoneOtp = false;
+  String? _loginVerificationId;
+  int? _loginResendToken;
 
   // État biométrique (local_auth + flutter_secure_storage)
   bool _biometricAvailable = false;
   bool _hasBiometricCredentials = false;
   String? _savedBioHint;
 
-  // Contrôleurs Inscription (Étape 1 -> Étape 2 Firebase OTP -> Étape 3 Retrait)
+  // Contrôleurs Inscription (Étape 1 -> Étape 2 Firebase OTP -> Étape 3 CIN + Retrait)
   late final TextEditingController _fullNameController;
   late final TextEditingController _cinController;
   late final TextEditingController _phoneController;
@@ -93,6 +98,8 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
     _countdownTimer?.cancel();
     _loginIdentifierController.dispose();
     _loginPasswordController.dispose();
+    _loginPhoneController.dispose();
+    _loginOtpController.dispose();
     _fullNameController.dispose();
     _cinController.dispose();
     _phoneController.dispose();
@@ -187,7 +194,10 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
         password: password,
       );
       if (!mounted) return;
-      setState(() => _loading = false);
+      setState(() {
+        _loading = false;
+        _needsLoginPhoneOtp = false;
+      });
       await _maybeOfferBiometricEnrollment(
         identifier: identifier,
         password: password,
@@ -195,6 +205,96 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
       if (!mounted) return;
       widget.onVerified();
     } on SignaliApiException catch (e) {
+      if (!mounted) return;
+      if (e.code == 'NEEDS_FIREBASE_PHONE_AUTH') {
+        final compact = identifier.replaceAll(RegExp(r'[\s()-]'), '');
+        if (!SignaliValidators.isValidCin(compact) && _loginPhoneController.text.trim().isEmpty) {
+          _loginPhoneController.text = SignaliValidators.normalizePhone(identifier);
+        }
+        setState(() {
+          _loading = false;
+          _needsLoginPhoneOtp = true;
+          _infoNotice =
+              'Nouvel appareil détecté : confirmez votre téléphone par SMS Firebase pour ouvrir votre session Firestore.';
+        });
+        return;
+      }
+      setState(() {
+        _loading = false;
+        _error = e.message;
+      });
+    }
+  }
+
+  Future<void> _sendLoginPhoneOtp() async {
+    final intlPhone = SignaliValidators.formatInternationalPhone(
+      _loginPhoneController.text,
+      defaultCountryCode: _countryCode,
+    );
+    if (!SignaliValidators.isValidInternationalPhone(intlPhone)) {
+      setState(() => _error = 'Saisissez le numéro de téléphone du compte (+216...).');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+      _infoNotice = null;
+    });
+
+    await widget.phoneAuthService.verifyPhoneNumber(
+      internationalPhone: intlPhone,
+      forceResendingToken: _loginResendToken,
+      onCodeSent: (verificationId, resendToken) {
+        if (!mounted) return;
+        _loginOtpController.clear();
+        setState(() {
+          _loading = false;
+          _loginVerificationId = verificationId;
+          _loginResendToken = resendToken;
+          _infoNotice = 'Code SMS envoyé au $intlPhone. Saisissez-le pour finaliser la connexion.';
+        });
+      },
+      onAutoCompleted: (_) async {
+        if (!mounted) return;
+        await _loginWithPassword();
+      },
+      onAutoRetrievalTimeout: (verificationId) {
+        if (!mounted) return;
+        setState(() => _loginVerificationId = verificationId);
+      },
+      onFailed: (err) {
+        if (!mounted) return;
+        setState(() {
+          _loading = false;
+          _error = err.message;
+        });
+      },
+    );
+  }
+
+  Future<void> _confirmLoginPhoneOtp() async {
+    if (_loginVerificationId == null || _loginVerificationId!.isEmpty) {
+      setState(() => _error = 'Demandez d’abord un code SMS.');
+      return;
+    }
+    final otp = _loginOtpController.text.trim();
+    if (!SignaliValidators.isValidOtp(otp)) {
+      setState(() => _error = 'Saisissez le code SMS à 6 chiffres.');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      await widget.phoneAuthService.verifySmsCode(
+        verificationId: _loginVerificationId!,
+        smsCode: otp,
+      );
+      if (!mounted) return;
+      _loginOtpController.clear();
+      await _loginWithPassword();
+    } on FirebasePhoneAuthException catch (e) {
       if (!mounted) return;
       setState(() {
         _loading = false;
@@ -225,6 +325,17 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
       });
     } on SignaliApiException catch (e) {
       if (!mounted) return;
+      if (e.code == 'NEEDS_FIREBASE_PHONE_AUTH') {
+        _loginIdentifierController.text =
+            (await widget.biometricAuthService.getSavedIdentifierHint()) ?? '';
+        setState(() {
+          _loading = false;
+          _needsLoginPhoneOtp = true;
+          _infoNotice =
+              'Session Firebase expirée sur cet appareil : confirmez votre SMS pour rétablir l’accès biométrique.';
+        });
+        return;
+      }
       setState(() {
         _loading = false;
         _error = e.message;
@@ -300,10 +411,9 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
 
     if (!isResend && widget.store.user == null) {
       try {
-        await widget.store.api.checkSignupAvailability(
+        await widget.store.checkSignupAvailability(
           cin: cin,
-          phone: intlPhone,
-          password: password,
+          intlPhone: intlPhone,
         );
       } on SignaliApiException catch (e) {
         if (!mounted) return;
@@ -419,22 +529,21 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
     });
 
     try {
-      final isUpdate = widget.store.user != null;
       await widget.store.completeFirebaseKyc(
-        firebaseIdToken: session.idToken,
-        fullName: '${payload.firstName} ${payload.lastName}'.trim(),
+        cin: payload.cin,
+        intlPhone: session.phoneNumber.isNotEmpty
+            ? session.phoneNumber
+            : _buildInternationalPhone(),
         firstName: payload.firstName,
         lastName: payload.lastName,
         birthDate: payload.birthDate,
         birthPlace: payload.birthPlace,
         address: payload.address,
-        cin: payload.cin,
+        password: password,
         channel: payload.channel,
         destination: payload.destination,
         cinRectoPath: payload.rectoPath,
         cinVersoPath: payload.versoPath,
-        password: password,
-        mode: isUpdate ? 'update' : 'signup',
       );
       if (!mounted) return;
       setState(() => _loading = false);
@@ -596,6 +705,63 @@ class _KycAuthScreenState extends State<KycAuthScreen> {
           ),
           child: Text(_loading ? 'Connexion en cours...' : 'Se connecter'),
         ),
+        if (_needsLoginPhoneOtp) ...[
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF8FAFC),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFCBD5E1)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Vérification SMS Firebase requise',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _loginPhoneController,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'Téléphone du compte (+216...)',
+                    hintText: '22458910',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton(
+                  onPressed: _loading ? null : _sendLoginPhoneOtp,
+                  child: Text(
+                    _loginVerificationId == null ? 'Envoyer le code SMS' : 'Renvoyer le SMS',
+                  ),
+                ),
+                if (_loginVerificationId != null) ...[
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _loginOtpController,
+                    keyboardType: TextInputType.number,
+                    maxLength: 6,
+                    decoration: const InputDecoration(
+                      labelText: 'Code SMS (6 chiffres)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  ElevatedButton(
+                    onPressed: _loading ? null : _confirmLoginPhoneOtp,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF0F172A),
+                      foregroundColor: Colors.white,
+                    ),
+                    child: const Text('Valider le SMS et ouvrir la session'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
         if (_biometricAvailable && _hasBiometricCredentials) ...[
           const SizedBox(height: 12),
           OutlinedButton.icon(

@@ -1,0 +1,49 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        'email' in request.auth.token &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email == 'wlidha09@gmail.com' &&
+        request.auth.token.email_verified == true
+      );
+    }
+
+    // Default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Photos CIN Recto / Verso protégées : cin_documents/{uid}/recto.jpg et verso.jpg
+    match /cin_documents/{uid}/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow write: if isSignedIn() &&
+        (request.auth.uid == uid || isAdmin()) &&
+        fileName in ['recto.jpg', 'verso.jpg'] &&
+        request.resource != null &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/.*');
+      allow delete: if isAdmin() || (isSignedIn() && request.auth.uid == uid);
+    }
+
+    // Preuves photos/vidéos des signalements : reports/{reportId}/{fileName}
+    match /reports/{reportId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() &&
+        reportId.matches('^[a-zA-Z0-9_\\-]{3,64}$') &&
+        request.resource != null &&
+        request.resource.size <= 25 * 1024 * 1024 &&
+        (
+          request.resource.contentType.matches('image/.*') ||
+          request.resource.contentType.matches('video/.*')
+        );
+      allow delete: if isAdmin();
+    }
+  }
+}

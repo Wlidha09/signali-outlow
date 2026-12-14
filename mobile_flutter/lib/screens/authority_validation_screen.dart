@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../firebase_options.dart';
 import '../models/signali_models.dart';
 import '../services/signali_api_service.dart';
 
@@ -12,65 +13,80 @@ class AuthorityValidationScreen extends StatefulWidget {
 }
 
 class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
-  final TextEditingController _emailController = TextEditingController(text: 'admin@signali.tn');
-  final TextEditingController _passwordController = TextEditingController();
   final TextEditingController _rejectController = TextEditingController();
+  final TextEditingController _commentController = TextEditingController();
 
   double _selectedFine = 100.0;
-  bool _needsClaim = false;
   bool _loading = false;
+  bool _loadingComments = false;
+  String? _loadedCommentsReportId;
+  List<ReportComment> _comments = <ReportComment>[];
   String? _statusMsg;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    _loadStatus();
+    if (widget.store.adminToken != null) {
+      _refreshQueue();
+    }
   }
 
   @override
   void dispose() {
-    _emailController.dispose();
-    _passwordController.dispose();
     _rejectController.dispose();
+    _commentController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadStatus() async {
+  Future<void> _refreshQueue() async {
     try {
-      final status = await widget.store.api.fetchAdminStatus();
-      if (mounted) {
-        setState(() => _needsClaim = status.needsInitialClaim);
-      }
-      if (widget.store.adminToken != null) {
-        await widget.store.refreshAuthorityQueue();
+      await widget.store.refreshAuthorityQueue();
+      final pending = widget.store.authorityReports
+          .where((r) => r.status == ReportStatus.enAttente)
+          .toList();
+      if (pending.isNotEmpty) {
+        await _loadComments(pending.first.id);
       }
     } on SignaliApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     }
   }
 
-  Future<void> _loginOrClaim() async {
-    if (_passwordController.text.length < 8) {
-      setState(() => _error = 'Mot de passe administrateur (8 caractères minimum) requis.');
-      return;
+  Future<void> _loadComments(String reportId) async {
+    setState(() {
+      _loadingComments = true;
+      _loadedCommentsReportId = reportId;
+    });
+    try {
+      final list = await widget.store.listReportComments(reportId);
+      if (mounted && _loadedCommentsReportId == reportId) {
+        setState(() {
+          _comments = list;
+          _loadingComments = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loadingComments = false);
     }
+  }
+
+  Future<void> _signInWithGoogle() async {
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      await widget.store.authenticateAdmin(
-        email: _emailController.text,
-        password: _passwordController.text,
-        initialClaim: _needsClaim,
-      );
+      await widget.store.authenticateAdminWithGoogle();
       if (!mounted) return;
-      _passwordController.clear();
-      setState(() {
-        _loading = false;
-        _needsClaim = false;
-      });
+      final pending = widget.store.authorityReports
+          .where((r) => r.status == ReportStatus.enAttente)
+          .toList();
+      if (pending.isNotEmpty) {
+        await _loadComments(pending.first.id);
+      }
+      if (!mounted) return;
+      setState(() => _loading = false);
     } on SignaliApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -80,13 +96,32 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
     }
   }
 
+  Future<void> _postAuthorityComment(String reportId) async {
+    final text = _commentController.text.trim();
+    if (text.isEmpty) return;
+    try {
+      final added = await widget.store.addReportComment(
+        reportId: reportId,
+        authorRole: 'authority',
+        authorLabel: 'Autorité municipale',
+        body: text,
+      );
+      _commentController.clear();
+      if (!mounted) return;
+      setState(() => _comments = <ReportComment>[..._comments, added]);
+    } on SignaliApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.message);
+    }
+  }
+
   Future<void> _confirmResetTestData() async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Purger les données de test ?'),
+        title: const Text('Purger Firestore et Firebase Storage ?'),
         content: const Text(
-          'Cette action supprime les utilisateurs de test, signalements, retraits, OTP et médias téléversés tout en conservant le compte administrateur.',
+          'Cette action supprime les utilisateurs, signalements, commentaires, retraits, verrous CIN/téléphone dans Firestore et tous les médias dans Firebase Storage.',
         ),
         actions: [
           TextButton(
@@ -115,8 +150,10 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
+        _comments = <ReportComment>[];
+        _loadedCommentsReportId = null;
         _statusMsg =
-            'Purge terminée (${outcome.clearedReports} signalement(s), ${outcome.clearedMediaFiles} média(s) supprimé(s)). Compteurs remis à zéro.';
+            'Purge terminée : ${outcome.clearedUsers} compte(s), ${outcome.clearedReports} signalement(s), ${outcome.clearedComments} commentaire(s) et ${outcome.clearedMediaFiles} fichier(s) Storage supprimés.';
       });
     } on SignaliApiException catch (e) {
       if (!mounted) return;
@@ -142,54 +179,37 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(
-                _needsClaim
-                    ? 'Activation initiale Autorités'
-                    : 'Connexion Portail Autorités',
-                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                _needsClaim
-                    ? 'Définissez le mot de passe administrateur principal pour ouvrir la console de validation.'
-                    : 'Authentification agent municipal requise pour valider les infractions et gérer la purge.',
-                style: const TextStyle(fontSize: 13, color: Color(0xFF475569)),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: _emailController,
-                keyboardType: TextInputType.emailAddress,
-                decoration: const InputDecoration(
-                  labelText: 'Email administrateur',
-                  border: OutlineInputBorder(),
-                ),
-              ),
+              const Icon(Icons.shield_outlined, size: 36, color: Color(0xFF0F172A)),
               const SizedBox(height: 12),
-              TextField(
-                controller: _passwordController,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'Mot de passe / Passcode',
-                  border: OutlineInputBorder(),
-                ),
+              const Text(
+                'Connexion Portail Autorités',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Connectez-vous avec votre compte Google administrateur autorisé (${SignaliFirebaseOptions.adminAuthorityEmail}) pour instruire les dossiers Firestore et accéder aux preuves Storage.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: Color(0xFF475569)),
               ),
               if (_error != null) ...[
-                const SizedBox(height: 10),
-                Text(_error!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12)),
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12),
+                ),
               ],
-              const SizedBox(height: 16),
-              ElevatedButton(
-                onPressed: _loading ? null : _loginOrClaim,
+              const SizedBox(height: 18),
+              ElevatedButton.icon(
+                onPressed: _loading ? null : _signInWithGoogle,
+                icon: const Icon(Icons.login),
+                label: Text(_loading ? 'Connexion Google...' : 'Se connecter avec Google'),
                 style: ElevatedButton.styleFrom(
                   minimumSize: const Size.fromHeight(48),
                   backgroundColor: const Color(0xFF0F172A),
                   foregroundColor: Colors.white,
                 ),
-                child: Text(_loading
-                    ? 'Connexion...'
-                    : _needsClaim
-                        ? 'Activer le compte administrateur'
-                        : 'Ouvrir l’espace Autorités'),
               ),
             ],
           ),
@@ -201,6 +221,13 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
         .where((r) => r.status == ReportStatus.enAttente)
         .toList();
     final current = pending.isNotEmpty ? pending.first : null;
+    if (current != null && _loadedCommentsReportId != current.id && !_loadingComments) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadComments(current.id);
+      });
+    }
+    final citizenSummary =
+        current?.citizenId != null ? widget.store.authorityCitizens[current!.citizenId!] : null;
     final split = FineDistribution.compute(_selectedFine);
 
     return SingleChildScrollView(
@@ -217,6 +244,11 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
                   style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: Color(0xFF0F172A)),
                 ),
               ),
+              IconButton(
+                onPressed: _loading ? null : _refreshQueue,
+                icon: const Icon(Icons.refresh),
+                tooltip: 'Actualiser Firestore',
+              ),
               TextButton(
                 onPressed: widget.store.signOutAdmin,
                 child: const Text('Déconnexion'),
@@ -225,14 +257,14 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
           ),
           const SizedBox(height: 4),
           Text(
-            '${pending.length} dossier(s) en attente d’instruction',
-            style: const TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+            '${pending.length} dossier(s) en attente · ${widget.store.stats.totalUsers} citoyen(s) · ${widget.store.stats.totalReports} signalement(s)',
+            style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
           ),
           const SizedBox(height: 10),
           OutlinedButton.icon(
             onPressed: _loading ? null : _confirmResetTestData,
             icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-            label: const Text('Purger les données de test'),
+            label: const Text('Purger Firestore & Storage (données de test)'),
             style: OutlinedButton.styleFrom(
               foregroundColor: const Color(0xFFDC2626),
               side: const BorderSide(color: Color(0xFFFCA5A5)),
@@ -263,7 +295,7 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
                 border: Border.all(color: const Color(0xFFE2E8F0)),
               ),
               child: const Text(
-                'Aucun signalement en attente. Soumettez un nouveau dossier depuis l’onglet Signaler.',
+                'Aucun signalement en attente dans Firestore.',
                 textAlign: TextAlign.center,
               ),
             )
@@ -294,6 +326,83 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
                       'Matricule : ${current.licensePlate}',
                       style: const TextStyle(fontWeight: FontWeight.w700),
                     ),
+                  if (current.evidenceUrl != null && current.evidenceUrl!.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    if (current.evidenceMediaType == EvidenceMediaType.video)
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0F172A),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          'Preuve vidéo stockée sur Firebase Storage (${current.evidenceStoragePath ?? "reports/"})',
+                          style: const TextStyle(color: Color(0xFF34D399), fontSize: 12),
+                        ),
+                      )
+                    else
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: Image.network(
+                          current.evidenceUrl!,
+                          height: 170,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                  ],
+                  if (citizenSummary != null) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Citoyen : ${citizenSummary.fullName ?? "Vérifié"} · CIN •••• ${citizenSummary.cinLast4} · Trust ${citizenSummary.trustScore}/100',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                          ),
+                          if (citizenSummary.cinRectoUrl != null ||
+                              citizenSummary.cinVersoUrl != null) ...[
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                if (citizenSummary.cinRectoUrl != null)
+                                  Expanded(
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: Image.network(
+                                        citizenSummary.cinRectoUrl!,
+                                        height: 70,
+                                        fit: BoxFit.cover,
+                                      ),
+                                    ),
+                                  ),
+                                if (citizenSummary.cinRectoUrl != null &&
+                                    citizenSummary.cinVersoUrl != null)
+                                  const SizedBox(width: 8),
+                                if (citizenSummary.cinVersoUrl != null)
+                                  Expanded(
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: Image.network(
+                                        citizenSummary.cinVersoUrl!,
+                                        height: 70,
+                                        fit: BoxFit.cover,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 14),
                   const Text('Montant amende réglementaire :', style: TextStyle(fontWeight: FontWeight.w700)),
                   const SizedBox(height: 8),
@@ -397,6 +506,62 @@ class _AuthorityValidationScreenState extends State<AuthorityValidationScreen> {
                       side: const BorderSide(color: Color(0xFFDC2626)),
                     ),
                     child: const Text('Rejeter avec motif'),
+                  ),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Commentaires du dossier',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 6),
+                  if (_loadingComments)
+                    const LinearProgressIndicator()
+                  else if (_comments.isEmpty)
+                    const Text(
+                      'Aucun commentaire.',
+                      style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                    )
+                  else
+                    ..._comments.map(
+                      (c) => Container(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: c.authorRole == 'authority'
+                              ? const Color(0xFFECFDF5)
+                              : const Color(0xFFF8FAFC),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${c.authorLabel} · ${c.createdAtLabel}',
+                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                            ),
+                            Text(c.body, style: const TextStyle(fontSize: 12)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _commentController,
+                          decoration: const InputDecoration(
+                            hintText: 'Note officielle autorité...',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        onPressed: () => _postAuthorityComment(current.id),
+                        child: const Text('Envoyer'),
+                      ),
+                    ],
                   ),
                 ],
               ),

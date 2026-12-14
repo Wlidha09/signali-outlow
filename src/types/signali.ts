@@ -6,6 +6,8 @@ export type PayoutChannel = 'D17' | 'Flouci' | 'RIB';
 
 export type WithdrawalStatus = 'complete' | 'en_cours' | 'echoue';
 
+export type EvidenceMediaType = 'image' | 'video';
+
 export type AppSection =
   | 'accueil'
   | 'signaler'
@@ -24,6 +26,7 @@ export type DesktopSpecTab =
 
 export interface CitizenUser {
   id?: string;
+  uid?: string;
   firebaseUid?: string;
   fullName: string;
   firstName?: string;
@@ -37,12 +40,18 @@ export interface CitizenUser {
   payoutChannel: PayoutChannel;
   payoutDestination: string;
   verified: boolean;
+  balanceTnd?: number;
+  cinRectoPath?: string;
+  cinVersoPath?: string;
+  cinRectoUrl?: string;
+  cinVersoUrl?: string;
   cinPhotosVerified?: boolean;
   cinPhotosCapturedAt?: string;
 }
 
 export interface CitizenReport {
   id: string;
+  citizenId?: string;
   category: InfractionCategory;
   subCategory?: string;
   title: string;
@@ -50,15 +59,29 @@ export interface CitizenReport {
   gpsCoords: string;
   timestamp: string;
   licensePlate?: string;
+  note?: string;
   status: ReportStatus;
   totalFineTnd: number;
   citizenRewardTnd: number;
+  evidenceStoragePath?: string;
   evidenceImage: string;
+  evidenceMediaType?: EvidenceMediaType;
   rejectionReason?: string;
+}
+
+export interface ReportComment {
+  id: string;
+  reportId: string;
+  authorUid: string;
+  authorRole: 'citizen' | 'authority';
+  authorLabel: string;
+  body: string;
+  createdAtLabel?: string;
 }
 
 export interface WithdrawalRecord {
   id: string;
+  citizenId?: string;
   amountTnd: number;
   channel: PayoutChannel;
   destination: string;

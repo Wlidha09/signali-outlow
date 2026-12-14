@@ -22,6 +22,11 @@ enum WithdrawalStatus {
   echoue,
 }
 
+enum EvidenceMediaType {
+  image,
+  video,
+}
+
 class FineDistribution {
   final double totalFineTnd;
   final double citizenShareTnd; // 70%
@@ -124,6 +129,11 @@ class CitizenUser {
   final String payoutDestination;
   final bool verified;
   final bool cinPhotosVerified;
+  final String? cinRectoPath;
+  final String? cinVersoPath;
+  final String? cinRectoUrl;
+  final String? cinVersoUrl;
+  final String? cinPhotosCapturedAt;
   final double balanceTnd;
 
   const CitizenUser({
@@ -142,13 +152,19 @@ class CitizenUser {
     required this.payoutDestination,
     required this.verified,
     this.cinPhotosVerified = false,
+    this.cinRectoPath,
+    this.cinVersoPath,
+    this.cinRectoUrl,
+    this.cinVersoUrl,
+    this.cinPhotosCapturedAt,
     this.balanceTnd = 0.0,
   });
 
   factory CitizenUser.fromJson(Map<String, dynamic> json) {
+    final uid = (json['uid'] ?? json['id'] ?? '').toString();
     return CitizenUser(
-      id: (json['id'] ?? '').toString(),
-      firebaseUid: json['firebaseUid']?.toString(),
+      id: uid,
+      firebaseUid: (json['firebaseUid'] ?? uid).toString(),
       fullName: (json['fullName'] ?? 'Citoyen Vérifié').toString(),
       firstName: json['firstName']?.toString(),
       lastName: json['lastName']?.toString(),
@@ -162,6 +178,11 @@ class CitizenUser {
       payoutDestination: (json['payoutDestination'] ?? '').toString(),
       verified: json['verified'] == true,
       cinPhotosVerified: json['cinPhotosVerified'] == true,
+      cinRectoPath: json['cinRectoPath']?.toString(),
+      cinVersoPath: json['cinVersoPath']?.toString(),
+      cinRectoUrl: json['cinRectoUrl']?.toString(),
+      cinVersoUrl: json['cinVersoUrl']?.toString(),
+      cinPhotosCapturedAt: json['cinPhotosCapturedAt']?.toString(),
       balanceTnd: (json['balanceTnd'] as num?)?.toDouble() ?? 0.0,
     );
   }
@@ -182,6 +203,11 @@ class CitizenUser {
     String? payoutDestination,
     bool? verified,
     bool? cinPhotosVerified,
+    String? cinRectoPath,
+    String? cinVersoPath,
+    String? cinRectoUrl,
+    String? cinVersoUrl,
+    String? cinPhotosCapturedAt,
     double? balanceTnd,
   }) {
     return CitizenUser(
@@ -200,9 +226,32 @@ class CitizenUser {
       payoutDestination: payoutDestination ?? this.payoutDestination,
       verified: verified ?? this.verified,
       cinPhotosVerified: cinPhotosVerified ?? this.cinPhotosVerified,
+      cinRectoPath: cinRectoPath ?? this.cinRectoPath,
+      cinVersoPath: cinVersoPath ?? this.cinVersoPath,
+      cinRectoUrl: cinRectoUrl ?? this.cinRectoUrl,
+      cinVersoUrl: cinVersoUrl ?? this.cinVersoUrl,
+      cinPhotosCapturedAt: cinPhotosCapturedAt ?? this.cinPhotosCapturedAt,
       balanceTnd: balanceTnd ?? this.balanceTnd,
     );
   }
+}
+
+class CitizenAuthoritySummary {
+  final String id;
+  final String cinLast4;
+  final int trustScore;
+  final String? fullName;
+  final String? cinRectoUrl;
+  final String? cinVersoUrl;
+
+  const CitizenAuthoritySummary({
+    required this.id,
+    required this.cinLast4,
+    required this.trustScore,
+    this.fullName,
+    this.cinRectoUrl,
+    this.cinVersoUrl,
+  });
 }
 
 class CinOcrExtractedData {
@@ -313,50 +362,84 @@ class CinOcrParser {
   }
 }
 
+class ReportComment {
+  final String id;
+  final String reportId;
+  final String authorUid;
+  final String authorRole; // 'citizen' | 'authority'
+  final String authorLabel;
+  final String body;
+  final String createdAtLabel;
+
+  const ReportComment({
+    required this.id,
+    required this.reportId,
+    required this.authorUid,
+    required this.authorRole,
+    required this.authorLabel,
+    required this.body,
+    required this.createdAtLabel,
+  });
+}
+
 class CitizenReport {
   final String id;
+  final String? citizenId;
   final InfractionCategory category;
   final String subCategory;
   final String location;
   final String gpsCoords;
   final String timestamp;
   final String? licensePlate;
+  final String? note;
   final ReportStatus status;
   final double totalFineTnd;
   final double citizenRewardTnd;
   final String? localEvidencePath;
+  final String? evidenceStoragePath;
   final String? evidenceUrl;
+  final EvidenceMediaType evidenceMediaType;
   final String? rejectionReason;
 
   const CitizenReport({
     required this.id,
+    this.citizenId,
     required this.category,
     required this.subCategory,
     required this.location,
     required this.gpsCoords,
     required this.timestamp,
     this.licensePlate,
+    this.note,
     required this.status,
     required this.totalFineTnd,
     required this.citizenRewardTnd,
     this.localEvidencePath,
+    this.evidenceStoragePath,
     this.evidenceUrl,
+    this.evidenceMediaType = EvidenceMediaType.image,
     this.rejectionReason,
   });
 
   factory CitizenReport.fromJson(Map<String, dynamic> json) {
+    final mediaRaw = (json['evidenceMediaType'] ?? 'image').toString().toLowerCase();
     return CitizenReport(
       id: (json['id'] ?? '').toString(),
+      citizenId: json['citizenId']?.toString(),
       category: SignaliValidators.parseCategory((json['category'] ?? 'circulation').toString()),
       subCategory: (json['subCategory'] ?? json['title'] ?? '').toString(),
       location: (json['location'] ?? 'Position GPS certifiée').toString(),
       gpsCoords: (json['gpsCoords'] ?? '').toString(),
       timestamp: (json['timestamp'] ?? '').toString(),
       licensePlate: json['licensePlate']?.toString(),
+      note: json['note']?.toString(),
       status: SignaliValidators.parseReportStatus((json['status'] ?? 'en_attente').toString()),
       totalFineTnd: (json['totalFineTnd'] as num?)?.toDouble() ?? 0.0,
       citizenRewardTnd: (json['citizenRewardTnd'] as num?)?.toDouble() ?? 0.0,
+      evidenceStoragePath: json['evidenceStoragePath']?.toString(),
       evidenceUrl: json['evidenceImage']?.toString(),
+      evidenceMediaType:
+          mediaRaw == 'video' ? EvidenceMediaType.video : EvidenceMediaType.image,
       rejectionReason: json['rejectionReason']?.toString(),
     );
   }
@@ -369,17 +452,21 @@ class CitizenReport {
   }) {
     return CitizenReport(
       id: id,
+      citizenId: citizenId,
       category: category,
       subCategory: subCategory,
       location: location,
       gpsCoords: gpsCoords,
       timestamp: timestamp,
       licensePlate: licensePlate,
+      note: note,
       status: status ?? this.status,
       totalFineTnd: totalFineTnd ?? this.totalFineTnd,
       citizenRewardTnd: citizenRewardTnd ?? this.citizenRewardTnd,
       localEvidencePath: localEvidencePath,
+      evidenceStoragePath: evidenceStoragePath,
       evidenceUrl: evidenceUrl,
+      evidenceMediaType: evidenceMediaType,
       rejectionReason: rejectionReason,
     );
   }
@@ -387,6 +474,7 @@ class CitizenReport {
 
 class WithdrawalRecord {
   final String id;
+  final String? citizenId;
   final double amountTnd;
   final PayoutChannel channel;
   final String destination;
@@ -396,6 +484,7 @@ class WithdrawalRecord {
 
   const WithdrawalRecord({
     required this.id,
+    this.citizenId,
     required this.amountTnd,
     required this.channel,
     required this.destination,
@@ -407,6 +496,7 @@ class WithdrawalRecord {
   factory WithdrawalRecord.fromJson(Map<String, dynamic> json) {
     return WithdrawalRecord(
       id: (json['id'] ?? '').toString(),
+      citizenId: json['citizenId']?.toString(),
       amountTnd: (json['amountTnd'] as num?)?.toDouble() ?? 0.0,
       channel: SignaliValidators.parseChannel((json['channel'] ?? 'D17').toString()),
       destination: (json['destination'] ?? '').toString(),

@@ -1,0 +1,345 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Reusable Hardened Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCin(cin) {
+      return cin is string && cin.size() == 8 && cin.matches('^[0-9]{8}$');
+    }
+
+    function isValidHashId(hashId) {
+      return hashId is string && hashId.size() == 64 && hashId.matches('^[a-f0-9]{64}$');
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (
+          'email' in request.auth.token &&
+          'email_verified' in request.auth.token &&
+          request.auth.token.email == 'wlidha09@gmail.com' &&
+          request.auth.token.email_verified == true
+        ) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Pillar 2: Validation Blueprints (synchronized with firebase-blueprint.json)
+    function isValidUser(data, uid) {
+      return data.keys().hasAll([
+        'uid', 'cin', 'phone', 'firstName', 'lastName', 'fullName',
+        'birthDate', 'birthPlace', 'address', 'trustScore',
+        'payoutChannel', 'payoutDestination', 'verified', 'balanceTnd',
+        'passwordVerifier', 'cinRectoPath', 'cinVersoPath',
+        'cinRectoUrl', 'cinVersoUrl', 'cinPhotosVerified',
+        'cinPhotosCapturedAt', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'cin', 'phone', 'firstName', 'lastName', 'fullName',
+        'birthDate', 'birthPlace', 'address', 'trustScore',
+        'payoutChannel', 'payoutDestination', 'verified', 'balanceTnd',
+        'passwordVerifier', 'cinRectoPath', 'cinVersoPath',
+        'cinRectoUrl', 'cinVersoUrl', 'cinPhotosVerified',
+        'cinPhotosCapturedAt', 'createdAt', 'updatedAt'
+      ]) &&
+      data.uid is string && data.uid == uid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+      isValidCin(data.cin) &&
+      data.phone is string && data.phone.size() >= 8 && data.phone.size() <= 16 && data.phone.matches('^\\+[1-9][0-9]{6,14}$') &&
+      data.firstName is string && data.firstName.size() >= 2 && data.firstName.size() <= 80 &&
+      data.lastName is string && data.lastName.size() >= 2 && data.lastName.size() <= 80 &&
+      data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
+      data.birthDate is string && data.birthDate.size() >= 4 && data.birthDate.size() <= 32 &&
+      data.birthPlace is string && data.birthPlace.size() >= 2 && data.birthPlace.size() <= 100 &&
+      data.address is string && data.address.size() >= 4 && data.address.size() <= 240 &&
+      data.trustScore is number && data.trustScore >= 0 && data.trustScore <= 100 &&
+      data.payoutChannel is string && data.payoutChannel in ['D17', 'Flouci', 'RIB'] &&
+      data.payoutDestination is string && data.payoutDestination.size() >= 8 && data.payoutDestination.size() <= 20 &&
+      data.payoutDestination.matches('^([0-9]{8}|[0-9]{20})$') &&
+      data.verified is bool &&
+      data.balanceTnd is number && data.balanceTnd >= 0 && data.balanceTnd <= 1000000 &&
+      data.passwordVerifier is string && data.passwordVerifier.size() >= 16 && data.passwordVerifier.size() <= 256 &&
+      data.cinRectoPath is string && data.cinRectoPath.size() >= 10 && data.cinRectoPath.size() <= 256 &&
+      data.cinVersoPath is string && data.cinVersoPath.size() >= 10 && data.cinVersoPath.size() <= 256 &&
+      data.cinRectoUrl is string && data.cinRectoUrl.size() >= 10 && data.cinRectoUrl.size() <= 1024 &&
+      data.cinVersoUrl is string && data.cinVersoUrl.size() >= 10 && data.cinVersoUrl.size() <= 1024 &&
+      data.cinPhotosVerified is bool &&
+      data.cinPhotosCapturedAt is string && data.cinPhotosCapturedAt.size() >= 10 && data.cinPhotosCapturedAt.size() <= 64 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidLock(data) {
+      return data.keys().hasAll(['uid', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidReport(data, reportId) {
+      return data.keys().hasAll([
+        'id', 'citizenId', 'category', 'subCategory', 'title',
+        'location', 'gpsCoords', 'timestamp', 'status',
+        'totalFineTnd', 'citizenRewardTnd', 'evidenceStoragePath',
+        'evidenceImage', 'evidenceMediaType', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'citizenId', 'category', 'subCategory', 'title',
+        'location', 'gpsCoords', 'timestamp', 'licensePlate', 'note',
+        'status', 'totalFineTnd', 'citizenRewardTnd', 'evidenceStoragePath',
+        'evidenceImage', 'evidenceMediaType', 'rejectionReason',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.id is string && data.id == reportId && data.id.size() >= 3 && data.id.size() <= 64 &&
+      isValidId(data.citizenId) &&
+      data.category is string && data.category in ['circulation', 'proprete', 'urbanisme'] &&
+      data.subCategory is string && data.subCategory.size() >= 3 && data.subCategory.size() <= 120 &&
+      data.title is string && data.title.size() >= 3 && data.title.size() <= 120 &&
+      data.location is string && data.location.size() >= 2 && data.location.size() <= 160 &&
+      data.gpsCoords is string && data.gpsCoords.size() >= 5 && data.gpsCoords.size() <= 80 &&
+      data.timestamp is string && data.timestamp.size() >= 4 && data.timestamp.size() <= 64 &&
+      (!('licensePlate' in data) || (data.licensePlate is string && data.licensePlate.size() >= 3 && data.licensePlate.size() <= 32)) &&
+      (!('note' in data) || (data.note is string && data.note.size() >= 1 && data.note.size() <= 500)) &&
+      data.status is string && data.status in ['en_attente', 'valide', 'rejete'] &&
+      data.totalFineTnd is number && data.totalFineTnd >= 20 && data.totalFineTnd <= 10000 &&
+      data.citizenRewardTnd is number && data.citizenRewardTnd >= 0 && data.citizenRewardTnd <= 7000 &&
+      data.evidenceStoragePath is string && data.evidenceStoragePath.size() >= 8 && data.evidenceStoragePath.size() <= 256 &&
+      data.evidenceStoragePath.matches('^reports/' + reportId + '/[a-zA-Z0-9_.\\-]+$') &&
+      data.evidenceImage is string && data.evidenceImage.size() >= 10 && data.evidenceImage.size() <= 1024 &&
+      data.evidenceMediaType is string && data.evidenceMediaType in ['image', 'video'] &&
+      (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() >= 5 && data.rejectionReason.size() <= 300)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidComment(data, reportId, commentId) {
+      return data.keys().hasAll(['id', 'reportId', 'authorUid', 'authorRole', 'authorLabel', 'body', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'reportId', 'authorUid', 'authorRole', 'authorLabel', 'body', 'createdAt']) &&
+        data.id is string && data.id == commentId && data.id.size() >= 3 && data.id.size() <= 64 &&
+        data.reportId is string && data.reportId == reportId && data.reportId.size() >= 3 && data.reportId.size() <= 64 &&
+        isValidId(data.authorUid) &&
+        data.authorRole is string && data.authorRole in ['citizen', 'authority'] &&
+        data.authorLabel is string && data.authorLabel.size() >= 2 && data.authorLabel.size() <= 80 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWithdrawal(data, withdrawalId) {
+      return data.keys().hasAll([
+        'id', 'citizenId', 'amountTnd', 'channel',
+        'destination', 'dateLabel', 'status', 'reference', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'citizenId', 'amountTnd', 'channel',
+        'destination', 'dateLabel', 'status', 'reference', 'createdAt'
+      ]) &&
+      data.id is string && data.id == withdrawalId && data.id.size() >= 3 && data.id.size() <= 64 &&
+      isValidId(data.citizenId) &&
+      data.amountTnd is number && data.amountTnd >= 10 && data.amountTnd <= 100000 &&
+      data.channel is string && data.channel in ['D17', 'Flouci', 'RIB'] &&
+      data.destination is string && data.destination.size() >= 4 && data.destination.size() <= 64 &&
+      data.dateLabel is string && data.dateLabel.size() >= 3 && data.dateLabel.size() <= 40 &&
+      data.status is string && data.status in ['complete', 'en_cours', 'echoue'] &&
+      data.reference is string && data.reference.size() >= 4 && data.reference.size() <= 48 &&
+      data.createdAt is timestamp;
+    }
+
+    // 1. Users Collection (Strict PII isolation: owner or verified admin only)
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        isOwner(uid) &&
+        isValidUser(incoming(), uid) &&
+        incoming().balanceTnd == 0 &&
+        incoming().trustScore == 85 &&
+        incoming().verified == true &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().cinRectoPath == ('cin_documents/' + uid + '/recto.jpg') &&
+        incoming().cinVersoPath == ('cin_documents/' + uid + '/verso.jpg') &&
+        (!('phone_number' in request.auth.token) || incoming().phone == request.auth.token.phone_number);
+
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidUser(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(uid) &&
+            incoming().cin == existing().cin &&
+            incoming().phone == existing().phone &&
+            incoming().verified == existing().verified &&
+            incoming().trustScore == existing().trustScore &&
+            (
+              // Action A: Citizen updates KYC/payout profile without touching balanceTnd
+              (
+                incoming().balanceTnd == existing().balanceTnd &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'firstName', 'lastName', 'fullName', 'birthDate', 'birthPlace',
+                  'address', 'payoutChannel', 'payoutDestination', 'passwordVerifier',
+                  'cinRectoPath', 'cinVersoPath', 'cinRectoUrl', 'cinVersoUrl',
+                  'cinPhotosVerified', 'cinPhotosCapturedAt', 'updatedAt'
+                ])
+              ) ||
+              // Action B: Atomic withdrawal deduction (balance decreases >= 10 TND)
+              (
+                incoming().balanceTnd <= existing().balanceTnd - 9.99 &&
+                incoming().balanceTnd >= 0 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'balanceTnd', 'payoutChannel', 'payoutDestination', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // 2. Non-PII Uniqueness Locks (single-doc get only; list strictly forbidden)
+    match /cin_locks/{cin} {
+      allow get: if isValidCin(cin);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidCin(cin) &&
+        isValidLock(incoming()) &&
+        incoming().uid == request.auth.uid;
+      allow delete: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+    }
+
+    match /phone_locks/{phoneHash} {
+      allow get: if isValidHashId(phoneHash);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidHashId(phoneHash) &&
+        isValidLock(incoming()) &&
+        incoming().uid == request.auth.uid;
+      allow delete: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+    }
+
+    // 3. Reports Collection
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isSignedIn() && (existing().citizenId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().citizenId == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+        isValidId(reportId) &&
+        isValidReport(incoming(), reportId) &&
+        incoming().citizenId == request.auth.uid &&
+        incoming().status == 'en_attente' &&
+        !('rejectionReason' in incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      // Only verified authority/admin may validate or reject pending reports
+      allow update: if isAdmin() &&
+        isValidId(reportId) &&
+        isValidReport(incoming(), reportId) &&
+        incoming().id == existing().id &&
+        incoming().citizenId == existing().citizenId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'totalFineTnd', 'citizenRewardTnd', 'rejectionReason', 'updatedAt'
+        ]);
+
+      allow delete: if isAdmin();
+
+      // 3a. Report Comments Subcollection (Master Gate on parent report)
+      match /comments/{commentId} {
+        allow get: if isValidId(reportId) && isValidId(commentId) && isSignedIn() && (
+          isAdmin() ||
+          get(/databases/$(database)/documents/reports/$(reportId)).data.citizenId == request.auth.uid
+        );
+        allow list: if isAdmin() || (
+          isSignedIn() &&
+          get(/databases/$(database)/documents/reports/$(reportId)).data.citizenId == request.auth.uid
+        );
+
+        allow create: if isSignedIn() &&
+          isValidId(reportId) &&
+          isValidId(commentId) &&
+          isValidComment(incoming(), reportId, commentId) &&
+          incoming().authorUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/reports/$(reportId)) &&
+          (
+            (isAdmin() && incoming().authorRole == 'authority') ||
+            (
+              get(/databases/$(database)/documents/reports/$(reportId)).data.citizenId == request.auth.uid &&
+              incoming().authorRole == 'citizen'
+            )
+          );
+
+        allow delete: if isAdmin();
+      }
+    }
+
+    // 4. Withdrawals Collection (atomic debit from users/{uid})
+    match /withdrawals/{withdrawalId} {
+      allow get: if isValidId(withdrawalId) && isSignedIn() && (existing().citizenId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().citizenId == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+        isValidId(withdrawalId) &&
+        isValidWithdrawal(incoming(), withdrawalId) &&
+        incoming().citizenId == request.auth.uid &&
+        incoming().status == 'en_cours' &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balanceTnd >= 0 &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balanceTnd <=
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balanceTnd - incoming().amountTnd + 0.01 &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balanceTnd >=
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balanceTnd - incoming().amountTnd - 0.01;
+
+      allow update: if isAdmin() &&
+        isValidId(withdrawalId) &&
+        isValidWithdrawal(incoming(), withdrawalId) &&
+        incoming().id == existing().id &&
+        incoming().citizenId == existing().citizenId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+
+      allow delete: if isAdmin();
+    }
+
+    // 5. Admins Directory (read-only by authenticated admin; write blocked from client SDKs)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+  }
+}

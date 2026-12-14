@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -28,20 +29,27 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
   InfractionCategory _category = InfractionCategory.circulation;
   String _subCategory = kSignaliCategories[InfractionCategory.circulation]!.subCategories.first;
 
+  EvidenceMediaType _captureMode = EvidenceMediaType.image;
   CameraController? _cameraController;
   bool _cameraReady = false;
-  XFile? _capturedFile; // Toujours null au départ : zéro photo par défaut, zéro galerie
+  bool _isRecordingVideo = false;
+  int _recordingSeconds = 0;
+  Timer? _recordingTimer;
+  XFile? _capturedFile; // Toujours null au départ : zéro média par défaut, zéro galerie
   String _gpsCoords = '';
   String _timestamp = '';
   bool _ocrBusy = false;
   bool _submitting = false;
   final TextEditingController _plateController = TextEditingController();
+  final TextEditingController _noteController = TextEditingController();
   String? _error;
 
   @override
   void dispose() {
+    _recordingTimer?.cancel();
     _cameraController?.dispose();
     _plateController.dispose();
+    _noteController.dispose();
     super.dispose();
   }
 
@@ -74,27 +82,44 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       _category = cat;
       _subCategory = sub;
       _capturedFile = null;
+      _isRecordingVideo = false;
+      _recordingSeconds = 0;
       _plateController.clear();
+      _noteController.clear();
       _gpsCoords = '';
       _error = null;
       _step = 1;
       _timestamp = DateTime.now().toIso8601String().substring(0, 16).replaceFirst('T', ' · ');
     });
 
-    await [Permission.camera, Permission.locationWhenInUse].request();
+    await [
+      Permission.camera,
+      Permission.microphone,
+      Permission.locationWhenInUse,
+    ].request();
     await _acquireGps();
+    await _initCameraController();
+  }
 
+  Future<void> _initCameraController() async {
     try {
       final cameras = await availableCameras();
       if (cameras.isNotEmpty) {
-        _cameraController?.dispose();
-        _cameraController = CameraController(
+        await _cameraController?.dispose();
+        final controller = CameraController(
           cameras.first,
           ResolutionPreset.high,
-          enableAudio: false,
+          enableAudio: _captureMode == EvidenceMediaType.video,
         );
-        await _cameraController!.initialize();
-        if (mounted) setState(() => _cameraReady = true);
+        await controller.initialize();
+        if (!mounted) {
+          await controller.dispose();
+          return;
+        }
+        setState(() {
+          _cameraController = controller;
+          _cameraReady = true;
+        });
       } else if (mounted) {
         setState(() {
           _cameraReady = false;
@@ -111,6 +136,17 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
     }
   }
 
+  Future<void> _switchCaptureMode(EvidenceMediaType mode) async {
+    if (_captureMode == mode || _isRecordingVideo) return;
+    setState(() {
+      _captureMode = mode;
+      _capturedFile = null;
+      _cameraReady = false;
+      _error = null;
+    });
+    await _initCameraController();
+  }
+
   Future<void> _captureDirectPhoto() async {
     if (_cameraController == null || !_cameraController!.value.isInitialized) {
       setState(() => _error = 'Initialisez la caméra avant de prendre la photo.');
@@ -118,6 +154,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
     }
     try {
       final file = await _cameraController!.takePicture();
+      if (!mounted) return;
       setState(() {
         _capturedFile = file;
         _timestamp = DateTime.now().toIso8601String().substring(0, 16).replaceFirst('T', ' · ');
@@ -128,6 +165,60 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
       }
     } catch (e) {
       setState(() => _error = 'Échec de capture caméra : $e');
+    }
+  }
+
+  Future<void> _startVideoCapture() async {
+    if (_cameraController == null || !_cameraController!.value.isInitialized) {
+      setState(() => _error = 'Initialisez la caméra avant de filmer.');
+      return;
+    }
+    try {
+      await _cameraController!.startVideoRecording();
+      _recordingTimer?.cancel();
+      setState(() {
+        _isRecordingVideo = true;
+        _recordingSeconds = 0;
+        _error = null;
+      });
+      _recordingTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        if (_recordingSeconds >= 14) {
+          timer.cancel();
+          _stopVideoCapture();
+        } else {
+          setState(() => _recordingSeconds += 1);
+        }
+      });
+    } catch (e) {
+      setState(() => _error = 'Impossible de démarrer la vidéo : $e');
+    }
+  }
+
+  Future<void> _stopVideoCapture() async {
+    _recordingTimer?.cancel();
+    if (_cameraController == null || !_cameraController!.value.isRecordingVideo) {
+      setState(() => _isRecordingVideo = false);
+      return;
+    }
+    try {
+      final file = await _cameraController!.stopVideoRecording();
+      if (!mounted) return;
+      setState(() {
+        _isRecordingVideo = false;
+        _capturedFile = file;
+        _timestamp = DateTime.now().toIso8601String().substring(0, 16).replaceFirst('T', ' · ');
+        _error = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isRecordingVideo = false;
+        _error = 'Erreur arrêt vidéo : $e';
+      });
     }
   }
 
@@ -153,7 +244,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
   Future<void> _submitFinalReport() async {
     final spec = kSignaliCategories[_category]!;
     if (_capturedFile == null) {
-      setState(() => _error = 'Une photo prise en direct par la caméra est obligatoire.');
+      setState(() => _error = 'Une preuve photo ou vidéo prise en direct est obligatoire.');
       return;
     }
     if (!SignaliValidators.isValidGps(_gpsCoords)) {
@@ -177,7 +268,9 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
         gpsCoords: _gpsCoords,
         timestamp: _timestamp,
         localEvidencePath: _capturedFile!.path,
+        mediaType: _captureMode,
         licensePlate: spec.requiresPlate ? _plateController.text : null,
+        note: _noteController.text.trim().isNotEmpty ? _noteController.text.trim() : null,
       );
       if (!mounted) return;
       setState(() => _submitting = false);
@@ -248,7 +341,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
           ),
           const SizedBox(height: 4),
           const Text(
-            'Caméra directe obligatoire · Zéro import galerie · GPS et horodatage certifiés',
+            'Photo ou vidéo directe obligatoire · Zéro import galerie · GPS et horodatage certifiés',
             style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
           ),
           const SizedBox(height: 16),
@@ -325,7 +418,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
             Row(
               children: [
                 TextButton.icon(
-                  onPressed: () => setState(() => _step = 0),
+                  onPressed: _isRecordingVideo ? null : () => setState(() => _step = 0),
                   icon: const Icon(Icons.arrow_back, size: 18),
                   label: const Text('Catégories'),
                 ),
@@ -334,24 +427,82 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
               ],
             ),
             const SizedBox(height: 8),
+            SegmentedButton<EvidenceMediaType>(
+              segments: const [
+                ButtonSegment(
+                  value: EvidenceMediaType.image,
+                  icon: Icon(Icons.camera_alt_outlined, size: 16),
+                  label: Text('Photo directe'),
+                ),
+                ButtonSegment(
+                  value: EvidenceMediaType.video,
+                  icon: Icon(Icons.videocam_outlined, size: 16),
+                  label: Text('Vidéo directe (15s max)'),
+                ),
+              ],
+              selected: {_captureMode},
+              onSelectionChanged: (sel) => _switchCaptureMode(sel.first),
+            ),
+            const SizedBox(height: 10),
             Container(
-              height: 300,
+              height: 280,
               decoration: BoxDecoration(
                 color: const Color(0xFF0F172A),
                 borderRadius: BorderRadius.circular(20),
               ),
               clipBehavior: Clip.antiAlias,
-              child: _capturedFile != null
-                  ? Image.file(File(_capturedFile!.path), fit: BoxFit.cover)
-                  : (_cameraReady && _cameraController != null)
-                      ? CameraPreview(_cameraController!)
-                      : const Center(
-                          child: Text(
-                            'Capteur caméra prêt · Aucune photo par défaut\nImport galerie désactivé',
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (_capturedFile != null && _captureMode == EvidenceMediaType.image)
+                    Image.file(File(_capturedFile!.path), fit: BoxFit.cover)
+                  else if (_capturedFile != null && _captureMode == EvidenceMediaType.video)
+                    const Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.check_circle, color: Color(0xFF34D399), size: 42),
+                          SizedBox(height: 8),
+                          Text(
+                            'Vidéo directe enregistrée\nPrête pour envoi vers Firebase Storage',
                             textAlign: TextAlign.center,
-                            style: TextStyle(color: Color(0xFF34D399), fontSize: 13),
+                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                    )
+                  else if (_cameraReady && _cameraController != null)
+                    CameraPreview(_cameraController!)
+                  else
+                    const Center(
+                      child: Text(
+                        'Capteur caméra prêt · Aucun média par défaut\nImport galerie désactivé',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Color(0xFF34D399), fontSize: 13),
+                      ),
+                    ),
+                  if (_isRecordingVideo)
+                    Positioned(
+                      top: 12,
+                      left: 12,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFDC2626),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
+                          'ENREGISTREMENT ${_recordingSeconds}s / 15s',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
                           ),
                         ),
+                      ),
+                    ),
+                ],
+              ),
             ),
             const SizedBox(height: 10),
             Row(
@@ -371,20 +522,45 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
               ],
             ),
             const SizedBox(height: 8),
-            ElevatedButton.icon(
-              onPressed: _capturedFile == null
-                  ? _captureDirectPhoto
-                  : () => setState(() => _capturedFile = null),
-              icon: Icon(_capturedFile == null ? Icons.camera : Icons.refresh),
-              label: Text(
-                _capturedFile == null ? 'Prendre la photo en direct' : 'Reprendre la photo',
+            if (_captureMode == EvidenceMediaType.image)
+              ElevatedButton.icon(
+                onPressed: _capturedFile == null
+                    ? _captureDirectPhoto
+                    : () => setState(() => _capturedFile = null),
+                icon: Icon(_capturedFile == null ? Icons.camera : Icons.refresh),
+                label: Text(
+                  _capturedFile == null ? 'Prendre la photo en direct' : 'Reprendre la photo',
+                ),
+                style: ElevatedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(48),
+                  backgroundColor: const Color(0xFF059669),
+                  foregroundColor: Colors.white,
+                ),
+              )
+            else
+              ElevatedButton.icon(
+                onPressed: _capturedFile != null
+                    ? () => setState(() => _capturedFile = null)
+                    : (_isRecordingVideo ? _stopVideoCapture : _startVideoCapture),
+                icon: Icon(
+                  _capturedFile != null
+                      ? Icons.refresh
+                      : (_isRecordingVideo ? Icons.stop : Icons.videocam),
+                ),
+                label: Text(
+                  _capturedFile != null
+                      ? 'Refilmer la preuve vidéo'
+                      : (_isRecordingVideo
+                          ? 'Arrêter la vidéo (${_recordingSeconds}s)'
+                          : 'Démarrer la vidéo en direct'),
+                ),
+                style: ElevatedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(48),
+                  backgroundColor:
+                      _isRecordingVideo ? const Color(0xFFDC2626) : const Color(0xFF059669),
+                  foregroundColor: Colors.white,
+                ),
               ),
-              style: ElevatedButton.styleFrom(
-                minimumSize: const Size.fromHeight(48),
-                backgroundColor: const Color(0xFF059669),
-                foregroundColor: Colors.white,
-              ),
-            ),
             if (spec.requiresPlate) ...[
               const SizedBox(height: 14),
               TextField(
@@ -398,6 +574,17 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
                 ),
               ),
             ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _noteController,
+              maxLength: 500,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                labelText: 'Commentaire ou précision (optionnel)',
+                hintText: 'Ex : Véhicule immobilisé devant la sortie piétonne',
+                border: OutlineInputBorder(),
+              ),
+            ),
             if (_error != null) ...[
               const SizedBox(height: 10),
               Text(_error!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12)),
@@ -406,7 +593,7 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
             ElevatedButton(
               onPressed: () {
                 if (_capturedFile == null) {
-                  setState(() => _error = 'Prenez d’abord une photo directe avec la caméra.');
+                  setState(() => _error = 'Prenez d’abord une photo ou vidéo directe.');
                   return;
                 }
                 if (!SignaliValidators.isValidGps(_gpsCoords)) {
@@ -443,8 +630,19 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
           Text(_subCategory, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
           const SizedBox(height: 6),
           Text('${spec.label} · $_gpsCoords'),
+          Text(
+            _captureMode == EvidenceMediaType.video
+                ? 'Preuve vidéo directe (Firebase Storage)'
+                : 'Preuve photo directe (Firebase Storage)',
+            style: const TextStyle(fontSize: 12, color: Color(0xFF059669), fontWeight: FontWeight.w700),
+          ),
           if (spec.requiresPlate)
             Text('Matricule : ${SignaliValidators.normalizePlate(_plateController.text)}'),
+          if (_noteController.text.trim().isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text('Note : ${_noteController.text.trim()}'),
+            ),
           const SizedBox(height: 16),
           Container(
             padding: const EdgeInsets.all(16),
@@ -479,7 +677,11 @@ class _ReportFlowScreenState extends State<ReportFlowScreen> {
               backgroundColor: const Color(0xFF059669),
               foregroundColor: Colors.white,
             ),
-            child: Text(_submitting ? 'Envoi sécurisé en cours...' : 'Soumettre aux autorités'),
+            child: Text(
+              _submitting
+                  ? 'Envoi vers Firebase Storage & Firestore...'
+                  : 'Soumettre aux autorités',
+            ),
           ),
         ],
       ),

@@ -178,6 +178,220 @@ class _HomeWalletScreenState extends State<HomeWalletScreen> {
     );
   }
 
+  Future<void> _openReportDetails(CitizenReport report) async {
+    final commentController = TextEditingController();
+    List<ReportComment> comments = <ReportComment>[];
+    bool loadingComments = true;
+    bool posting = false;
+    bool initialized = false;
+    String? commentError;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            if (!initialized) {
+              initialized = true;
+              widget.store.listReportComments(report.id).then((loaded) {
+                if (ctx.mounted) {
+                  setModalState(() {
+                    comments = loaded;
+                    loadingComments = false;
+                  });
+                }
+              }).catchError((_) {
+                if (ctx.mounted) {
+                  setModalState(() => loadingComments = false);
+                }
+              });
+            }
+
+            return Padding(
+              padding: EdgeInsets.only(
+                left: 20,
+                right: 20,
+                top: 20,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            report.subCategory,
+                            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                        _statusChip(report.status),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '${report.id} · ${report.gpsCoords} · ${report.timestamp}',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                    ),
+                    if (report.licensePlate != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        'Matricule : ${report.licensePlate}',
+                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                      ),
+                    ],
+                    if (report.rejectionReason != null && report.rejectionReason!.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFEF2F2),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          'Motif de rejet : ${report.rejectionReason}',
+                          style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12),
+                        ),
+                      ),
+                    ],
+                    if (report.evidenceUrl != null && report.evidenceUrl!.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      if (report.evidenceMediaType == EvidenceMediaType.video)
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0F172A),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            'Preuve vidéo archivée sur Firebase Storage (${report.evidenceStoragePath ?? "reports/"})',
+                            style: const TextStyle(color: Color(0xFF34D399), fontSize: 12),
+                          ),
+                        )
+                      else
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(14),
+                          child: Image.network(
+                            report.evidenceUrl!,
+                            height: 180,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
+                    ],
+                    const SizedBox(height: 14),
+                    const Text(
+                      'Commentaires (Firestore)',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                    ),
+                    const SizedBox(height: 8),
+                    if (loadingComments)
+                      const LinearProgressIndicator()
+                    else if (comments.isEmpty)
+                      const Text(
+                        'Aucun commentaire pour ce dossier.',
+                        style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                      )
+                    else
+                      ...comments.map(
+                        (c) => Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: c.authorRole == 'authority'
+                                ? const Color(0xFFECFDF5)
+                                : const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${c.authorLabel} · ${c.createdAtLabel}',
+                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(c.body, style: const TextStyle(fontSize: 12)),
+                            ],
+                          ),
+                        ),
+                      ),
+                    if (commentError != null) ...[
+                      const SizedBox(height: 6),
+                      Text(commentError!, style: const TextStyle(color: Color(0xFFDC2626), fontSize: 12)),
+                    ],
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: commentController,
+                            decoration: const InputDecoration(
+                              hintText: 'Ajouter une précision...',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          onPressed: posting
+                              ? null
+                              : () async {
+                                  final text = commentController.text.trim();
+                                  if (text.isEmpty) return;
+                                  setModalState(() {
+                                    posting = true;
+                                    commentError = null;
+                                  });
+                                  try {
+                                    final added = await widget.store.addReportComment(
+                                      reportId: report.id,
+                                      authorRole: 'citizen',
+                                      authorLabel: widget.store.user?.fullName ?? 'Citoyen',
+                                      body: text,
+                                    );
+                                    commentController.clear();
+                                    if (ctx.mounted) {
+                                      setModalState(() {
+                                        posting = false;
+                                        comments = <ReportComment>[...comments, added];
+                                      });
+                                    }
+                                  } on SignaliApiException catch (e) {
+                                    if (ctx.mounted) {
+                                      setModalState(() {
+                                        posting = false;
+                                        commentError = e.message;
+                                      });
+                                    }
+                                  }
+                                },
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF059669),
+                            foregroundColor: Colors.white,
+                          ),
+                          child: const Text('Envoyer'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _statusChip(ReportStatus status) {
     switch (status) {
       case ReportStatus.valide:
@@ -386,59 +600,74 @@ class _HomeWalletScreenState extends State<HomeWalletScreen> {
               )
             else
               ...filteredReports.map(
-                (report) => Container(
-                  margin: const EdgeInsets.only(bottom: 10),
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: const Color(0xFFE2E8F0)),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              report.subCategory,
-                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              '${report.id} · ${report.location} · ${report.timestamp}',
-                              style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
-                            ),
-                            if (report.licensePlate != null) ...[
-                              const SizedBox(height: 4),
+                (report) => InkWell(
+                  onTap: () => _openReportDetails(report),
+                  borderRadius: BorderRadius.circular(18),
+                  child: Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
                               Text(
-                                report.licensePlate!,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 12,
-                                  color: Color(0xFF0F172A),
-                                ),
+                                report.subCategory,
+                                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
                               ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${report.id} · ${report.location} · ${report.timestamp}',
+                                style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                              ),
+                              if (report.licensePlate != null) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  report.licensePlate!,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12,
+                                    color: Color(0xFF0F172A),
+                                  ),
+                                ),
+                              ],
+                              if (report.evidenceMediaType == EvidenceMediaType.video) ...[
+                                const SizedBox(height: 4),
+                                const Text(
+                                  'Preuve vidéo Storage · Toucher pour suivre',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: Color(0xFF059669),
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
                             ],
+                          ),
+                        ),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            _statusChip(report.status),
+                            const SizedBox(height: 4),
+                            Text(
+                              report.status == ReportStatus.valide
+                                  ? '+${report.citizenRewardTnd.toStringAsFixed(2)} TND'
+                                  : report.status == ReportStatus.enAttente
+                                      ? '~${report.citizenRewardTnd.toStringAsFixed(2)} TND'
+                                      : '0.00 TND',
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+                            ),
                           ],
                         ),
-                      ),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          _statusChip(report.status),
-                          const SizedBox(height: 4),
-                          Text(
-                            report.status == ReportStatus.valide
-                                ? '+${report.citizenRewardTnd.toStringAsFixed(2)} TND'
-                                : report.status == ReportStatus.enAttente
-                                    ? '~${report.citizenRewardTnd.toStringAsFixed(2)} TND'
-                                    : '0.00 TND',
-                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
-                          ),
-                        ],
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),

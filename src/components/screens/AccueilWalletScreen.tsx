@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -7,14 +7,18 @@ import {
   CheckCircle2,
   Clock,
   HardHat,
+  MessageSquare,
+  Send,
   ShieldCheck,
   Trash2,
   X,
   XCircle,
 } from 'lucide-react';
+import { firestoreRepository } from '../../services/firestoreRepository';
 import type {
   CitizenReport,
   CitizenUser,
+  ReportComment,
   ReportStatus,
   WithdrawalRecord,
   WithdrawalStatus,
@@ -44,7 +48,47 @@ export function AccueilWalletScreen({
 }: AccueilWalletScreenProps) {
   const [filter, setFilter] = useState<ReportFilter>('all');
   const [selectedReport, setSelectedReport] = useState<CitizenReport | null>(null);
+  const [comments, setComments] = useState<ReportComment[]>([]);
+  const [commentInput, setCommentInput] = useState('');
+  const [commentBusy, setCommentBusy] = useState(false);
   const [simulatedFine, setSimulatedFine] = useState(100);
+
+  useEffect(() => {
+    if (!selectedReport) {
+      setComments([]);
+      return;
+    }
+    let cancelled = false;
+    firestoreRepository
+      .listReportComments(selectedReport.id)
+      .then((list) => {
+        if (!cancelled) setComments(list);
+      })
+      .catch(() => {
+        if (!cancelled) setComments([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedReport]);
+
+  const handleAddComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedReport || !user || !commentInput.trim()) return;
+    setCommentBusy(true);
+    try {
+      const added = await firestoreRepository.addReportComment({
+        reportId: selectedReport.id,
+        authorRole: 'citizen',
+        authorLabel: user.fullName || `CIN •••• ${user.cin.slice(-4)}`,
+        body: commentInput.trim(),
+      });
+      setComments((prev) => [...prev, added]);
+      setCommentInput('');
+    } finally {
+      setCommentBusy(false);
+    }
+  };
 
   const filteredReports =
     filter === 'all' ? reports : reports.filter((r) => r.status === filter);
@@ -297,7 +341,7 @@ export function AccueilWalletScreen({
             <div>
               <h2 className="text-base font-bold text-[#0F172A]">Mes signalements</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Suivi en temps réel des dossiers soumis par caméra directe
+                Suivi temps réel Cloud Firestore des dossiers soumis par caméra directe
               </p>
             </div>
 
@@ -464,12 +508,12 @@ export function AccueilWalletScreen({
 
       {selectedReport && (
         <div
-          className="fixed inset-0 z-50 bg-[#0F172A]/60 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-[#0F172A]/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-label={`Détails du signalement ${selectedReport.id}`}
         >
-          <div className="w-full max-w-lg bg-white rounded-3xl p-6 shadow-2xl space-y-4">
+          <div className="w-full max-w-lg bg-white rounded-3xl p-6 shadow-2xl space-y-4 my-auto">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="font-mono text-xs text-slate-500">{selectedReport.id}</p>
@@ -488,12 +532,21 @@ export function AccueilWalletScreen({
             </div>
 
             <div className="rounded-2xl overflow-hidden aspect-[16/10] bg-[#0F172A]">
-              <img
-                src={selectedReport.evidenceImage}
-                alt={selectedReport.title}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
+              {selectedReport.evidenceMediaType === 'video' ? (
+                <video
+                  src={selectedReport.evidenceImage}
+                  controls
+                  playsInline
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <img
+                  src={selectedReport.evidenceImage}
+                  alt={selectedReport.title}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              )}
             </div>
 
             <div className="space-y-2 text-sm">
@@ -546,6 +599,51 @@ export function AccueilWalletScreen({
                     </div>
                   );
                 })()
+              )}
+            </div>
+
+            <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/80 p-3.5 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
+                <MessageSquare size={14} className="text-[#059669]" aria-hidden="true" />
+                <span>Commentaires &amp; suivi ({comments.length})</span>
+              </div>
+
+              {comments.length > 0 ? (
+                <ul className="space-y-1.5 max-h-32 overflow-y-auto text-xs">
+                  {comments.map((c) => (
+                    <li key={c.id} className="rounded-xl bg-white border border-slate-200/70 px-3 py-2">
+                      <div className="flex items-center justify-between text-[11px] text-slate-500">
+                        <span className="font-bold text-[#0F172A]">
+                          {c.authorLabel} ({c.authorRole === 'authority' ? 'Autorité' : 'Citoyen'})
+                        </span>
+                        <span>{c.createdAtLabel}</span>
+                      </div>
+                      <p className="text-slate-700 mt-0.5">{c.body}</p>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-slate-500">Aucun commentaire pour ce dossier.</p>
+              )}
+
+              {user && (
+                <form onSubmit={handleAddComment} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={commentInput}
+                    onChange={(e) => setCommentInput(e.target.value)}
+                    placeholder="Ajouter une précision..."
+                    className="flex-1 h-9 px-3 rounded-lg bg-white border border-slate-300 text-xs text-[#0F172A] focus:outline-none focus:border-[#059669]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={commentBusy || !commentInput.trim()}
+                    aria-label="Publier le commentaire"
+                    className="min-h-[36px] px-3 rounded-lg bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1"
+                  >
+                    <Send size={13} aria-hidden="true" />
+                  </button>
+                </form>
               )}
             </div>
 

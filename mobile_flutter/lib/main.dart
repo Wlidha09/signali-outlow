@@ -1,5 +1,6 @@
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'firebase_options.dart';
 import 'screens/authority_validation_screen.dart';
 import 'screens/home_wallet_screen.dart';
 import 'screens/kyc_auth_screen.dart';
@@ -10,7 +11,9 @@ import 'services/signali_api_service.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
-    await Firebase.initializeApp();
+    await Firebase.initializeApp(
+      options: SignaliFirebaseOptions.currentPlatform,
+    );
   } catch (e) {
     debugPrint('Initialisation Firebase ignorée hors configuration native : $e');
   }

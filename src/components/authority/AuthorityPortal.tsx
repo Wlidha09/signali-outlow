@@ -5,15 +5,27 @@ import {
   CheckCircle2,
   ChevronLeft,
   Clock,
+  CreditCard,
   HardHat,
   Lock,
+  LogOut,
   MapPin,
+  MessageSquare,
+  Send,
   ShieldCheck,
   Trash2,
   XCircle,
 } from 'lucide-react';
-import type { CitizenReport, ReportStatus } from '../../types/signali';
-import { ApiError, signaliApi, type ServerStats } from '../../utils/apiClient';
+import {
+  type AuthorityStats,
+  firestoreRepository,
+} from '../../services/firestoreRepository';
+import type { CitizenReport, ReportComment, ReportStatus } from '../../types/signali';
+import {
+  ADMIN_AUTHORITY_EMAIL,
+  signInAuthorityWithGoogle,
+  signOutFirebaseWeb,
+} from '../../utils/firebaseClient';
 import {
   CATEGORY_CATALOG,
   calculateFineDistribution,
@@ -23,7 +35,8 @@ import {
 
 interface AuthorityPortalProps {
   adminToken: string | null;
-  onAdminAuthenticated: (token: string) => void;
+  adminEmail?: string | null;
+  onAdminAuthenticated: (uid: string) => void;
   onDataMutated: () => void;
   onBackToCitizen?: () => void;
 }
@@ -38,24 +51,33 @@ const PRESET_REJECTION_REASONS = [
 
 export function AuthorityPortal({
   adminToken,
+  adminEmail,
   onAdminAuthenticated,
   onDataMutated,
   onBackToCitizen,
 }: AuthorityPortalProps) {
-  const [needsInitialClaim, setNeedsInitialClaim] = useState(false);
-  const [envPasscodeConfigured, setEnvPasscodeConfigured] = useState(false);
-  const [authEmail, setAuthEmail] = useState('admin@signali.tn');
-  const [authPassword, setAuthPassword] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [reports, setReports] = useState<Array<CitizenReport & { citizenId?: string }>>([]);
   const [citizenSummaries, setCitizenSummaries] = useState<
-    Record<string, { id: string; cinLast4: string; trustScore: number }>
+    Record<
+      string,
+      {
+        id: string;
+        cinLast4: string;
+        trustScore: number;
+        fullName?: string;
+        cinRectoUrl?: string;
+        cinVersoUrl?: string;
+      }
+    >
   >({});
-  const [stats, setStats] = useState<ServerStats | null>(null);
+  const [stats, setStats] = useState<AuthorityStats | null>(null);
   const [filter, setFilter] = useState<AuthorityFilter>('en_attente');
   const [selectedId, setSelectedId] = useState<string>('');
+  const [comments, setComments] = useState<ReportComment[]>([]);
+  const [commentInput, setCommentInput] = useState('');
   const [fineInput, setFineInput] = useState<string>('100');
   const [rejectionReason, setRejectionReason] = useState<string>('');
   const [actionError, setActionError] = useState<string | null>(null);
@@ -63,9 +85,9 @@ export function AuthorityPortal({
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
-  const loadAuthorityData = useCallback(async (token: string) => {
+  const loadAuthorityData = useCallback(async () => {
     try {
-      const res = await signaliApi.getAuthorityReports(token);
+      const res = await firestoreRepository.loadAuthorityQueue();
       setReports(res.reports);
       setCitizenSummaries(res.citizenSummaries);
       setStats(res.stats);
@@ -74,40 +96,55 @@ export function AuthorityPortal({
         return res.reports.find((r) => r.status === 'en_attente')?.id ?? res.reports[0]?.id ?? '';
       });
     } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : 'Erreur de chargement des dossiers.');
+      setActionError(err instanceof Error ? err.message : 'Erreur de chargement Firestore.');
     }
-  }, []);
-
-  useEffect(() => {
-    signaliApi
-      .getAdminStatus()
-      .then((status) => {
-        setNeedsInitialClaim(status.needsInitialClaim);
-        setEnvPasscodeConfigured(status.envPasscodeConfigured);
-        setStats(status.stats);
-      })
-      .catch(() => {});
   }, []);
 
   useEffect(() => {
     if (adminToken) {
-      loadAuthorityData(adminToken);
+      void loadAuthorityData();
     }
   }, [adminToken, loadAuthorityData]);
 
-  const handleAdminSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const filteredReports =
+    filter === 'all' ? reports : reports.filter((r) => r.status === filter);
+  const selectedReport =
+    reports.find((r) => r.id === selectedId) ?? filteredReports[0] ?? reports[0];
+
+  useEffect(() => {
+    if (!adminToken || !selectedReport) {
+      setComments([]);
+      return;
+    }
+    let cancelled = false;
+    firestoreRepository
+      .listReportComments(selectedReport.id)
+      .then((list) => {
+        if (!cancelled) setComments(list);
+      })
+      .catch(() => {
+        if (!cancelled) setComments([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [adminToken, selectedReport]);
+
+  const handleGoogleAdminLogin = async () => {
     setAuthLoading(true);
     setAuthError(null);
     try {
-      const res = needsInitialClaim
-        ? await signaliApi.bootstrapClaimAdmin(authEmail, authPassword)
-        : await signaliApi.loginAdmin(authEmail, authPassword);
-      setAuthPassword('');
-      setNeedsInitialClaim(false);
-      onAdminAuthenticated(res.token);
+      const user = await signInAuthorityWithGoogle();
+      if (user.email?.toLowerCase() !== ADMIN_AUTHORITY_EMAIL.toLowerCase()) {
+        await signOutFirebaseWeb();
+        setAuthError(
+          `Compte Google non autorisé (${user.email ?? 'inconnu'}). Connectez-vous avec le compte administrateur ${ADMIN_AUTHORITY_EMAIL}.`
+        );
+        return;
+      }
+      onAdminAuthenticated(user.uid);
     } catch (err) {
-      setAuthError(err instanceof ApiError ? err.message : 'Authentification refusée.');
+      setAuthError(err instanceof Error ? err.message : 'Authentification Google refusée.');
     } finally {
       setAuthLoading(false);
     }
@@ -119,80 +156,41 @@ export function AuthorityPortal({
         <div className="max-w-md mx-auto rounded-3xl bg-white card-elevated p-7 space-y-5">
           <div className="flex items-center gap-2.5 text-[#0F172A]">
             <Lock size={20} className="text-[#059669]" aria-hidden="true" />
-            <h1 className="text-lg font-extrabold">
-              {needsInitialClaim
-                ? 'Configuration Compte Administrateur'
-                : 'Accès Espace Autorités & Modération'}
-            </h1>
+            <h1 className="text-lg font-extrabold">Accès Espace Autorités &amp; Modération</h1>
           </div>
 
           <p className="text-xs text-slate-600 leading-relaxed">
-            {needsInitialClaim
-              ? 'Définissez le mot de passe du compte administrateur principal (stocké haché côté serveur) pour activer la modération et la purge pré-production.'
-              : envPasscodeConfigured
-              ? 'Authentifiez-vous avec le code administrateur configuré sur le serveur.'
-              : 'Connectez-vous avec votre compte administrateur pour instruire les signalements.'}
+            Connectez-vous avec votre compte Google administrateur autorisé pour instruire les signalements Cloud Firestore et gérer la purge des données de test (Firestore + Firebase Storage).
           </p>
 
-          <form onSubmit={handleAdminSubmit} className="space-y-4">
-            <div>
-              <label htmlFor="admin-email" className="block text-xs font-bold text-[#0F172A] mb-1">
-                Email administrateur
-              </label>
-              <input
-                id="admin-email"
-                type="email"
-                required
-                value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
-                className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] border border-slate-200 text-sm text-[#0F172A] focus:outline-none focus:border-[#059669]"
-              />
-            </div>
+          {authError && (
+            <p role="alert" className="text-xs font-semibold text-[#DC2626] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+              {authError}
+            </p>
+          )}
 
-            <div>
-              <label htmlFor="admin-password" className="block text-xs font-bold text-[#0F172A] mb-1">
-                Mot de passe {needsInitialClaim ? '(min. 8 caractères)' : ''}
-              </label>
-              <input
-                id="admin-password"
-                type="password"
-                required
-                value={authPassword}
-                onChange={(e) => {
-                  setAuthPassword(e.target.value);
-                  setAuthError(null);
-                }}
-                className="w-full h-11 px-3.5 rounded-xl bg-[#F8FAFC] border border-slate-200 text-sm text-[#0F172A] focus:outline-none focus:border-[#059669]"
-              />
-            </div>
+          <button
+            type="button"
+            disabled={authLoading}
+            onClick={handleGoogleAdminLogin}
+            className="w-full min-h-[48px] rounded-xl bg-[#0F172A] hover:bg-[#1E293B] disabled:opacity-60 text-white font-bold text-sm"
+          >
+            {authLoading ? 'Connexion Google en cours...' : 'Se connecter avec Google Autorité'}
+          </button>
 
-            {authError && (
-              <p role="alert" className="text-xs font-semibold text-[#DC2626] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
-                {authError}
-              </p>
-            )}
-
+          {onBackToCitizen && (
             <button
-              type="submit"
-              disabled={authLoading}
-              className="w-full min-h-[46px] rounded-xl bg-[#0F172A] hover:bg-[#1E293B] disabled:opacity-60 text-white font-bold text-sm"
+              type="button"
+              onClick={onBackToCitizen}
+              className="w-full min-h-[42px] rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:text-[#0F172A]"
             >
-              {authLoading
-                ? 'Vérification...'
-                : needsInitialClaim
-                ? 'Créer et activer le compte Admin'
-                : 'Se connecter à l’Espace Autorités'}
+              Retour à l’accueil citoyen
             </button>
-          </form>
+          )}
         </div>
       </div>
     );
   }
-
-  const filteredReports =
-    filter === 'all' ? reports : reports.filter((r) => r.status === filter);
-  const selectedReport =
-    reports.find((r) => r.id === selectedId) ?? filteredReports[0] ?? reports[0];
 
   const parsedFine = Number.parseFloat(fineInput.replace(',', '.'));
   const previewFine = Number.isFinite(parsedFine) && parsedFine > 0 ? parsedFine : 0;
@@ -214,21 +212,16 @@ export function AuthorityPortal({
     setBusyAction(true);
     setActionError(null);
     try {
-      const res = await signaliApi.validateAuthorityReport(
-        adminToken,
-        selectedReport.id,
-        parsedFine
-      );
-      setStats(res.stats);
-      await loadAuthorityData(adminToken);
+      const res = await firestoreRepository.validateAuthorityReport(selectedReport.id, parsedFine);
+      await loadAuthorityData();
       onDataMutated();
       setFeedbackBanner(
-        `Dossier ${selectedReport.id} validé · +${res.citizenCreditTnd.toFixed(
+        `Dossier ${selectedReport.id} validé dans Firestore · +${res.citizenCreditTnd.toFixed(
           2
         )} TND crédités au citoyen (70%)`
       );
     } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : 'Erreur de validation.');
+      setActionError(err instanceof Error ? err.message : 'Erreur de validation Firestore.');
     } finally {
       setBusyAction(false);
     }
@@ -243,18 +236,33 @@ export function AuthorityPortal({
     setBusyAction(true);
     setActionError(null);
     try {
-      const res = await signaliApi.rejectAuthorityReport(
-        adminToken,
-        selectedReport.id,
-        rejectionReason
-      );
-      setStats(res.stats);
+      await firestoreRepository.rejectAuthorityReport(selectedReport.id, rejectionReason);
       setRejectionReason('');
-      await loadAuthorityData(adminToken);
+      await loadAuthorityData();
       onDataMutated();
-      setFeedbackBanner(`Dossier ${selectedReport.id} rejeté avec motif enregistré.`);
+      setFeedbackBanner(`Dossier ${selectedReport.id} rejeté dans Firestore avec motif enregistré.`);
     } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : 'Erreur lors du rejet.');
+      setActionError(err instanceof Error ? err.message : 'Erreur lors du rejet Firestore.');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleAddAuthorityComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedReport || !commentInput.trim()) return;
+    setBusyAction(true);
+    try {
+      const added = await firestoreRepository.addReportComment({
+        reportId: selectedReport.id,
+        authorRole: 'authority',
+        authorLabel: adminEmail || 'Autorité municipale',
+        body: commentInput.trim(),
+      });
+      setComments((prev) => [...prev, added]);
+      setCommentInput('');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Impossible d’ajouter le commentaire.');
     } finally {
       setBusyAction(false);
     }
@@ -264,17 +272,28 @@ export function AuthorityPortal({
     setBusyAction(true);
     setActionError(null);
     try {
-      const res = await signaliApi.resetTestData(adminToken);
-      setStats(res.stats);
+      const res = await firestoreRepository.resetAllFirestoreAndStorageTestData();
       setReports([]);
+      setCitizenSummaries({});
       setSelectedId('');
+      setComments([]);
+      setStats({
+        totalUsers: 0,
+        totalReports: 0,
+        pendingReports: 0,
+        validatedReports: 0,
+        rejectedReports: 0,
+        totalWithdrawals: 0,
+        totalCitizenPaidTnd: 0,
+        totalStateCollectedTnd: 0,
+      });
       setConfirmResetOpen(false);
       onDataMutated();
       setFeedbackBanner(
-        `Purge effectuée (${res.clearedReports} signalements, ${res.clearedUsers} comptes test, ${res.clearedMediaFiles} médias supprimés). Compteurs à zéro.`
+        `Purge Firestore & Storage effectuée (${res.clearedReports} signalements, ${res.clearedComments} commentaires, ${res.clearedUsers} profils, ${res.clearedWithdrawals} retraits, ${res.clearedStorageFiles} fichiers Storage supprimés). Compteurs à zéro.`
       );
     } catch (err) {
-      setActionError(err instanceof ApiError ? err.message : 'Erreur lors de la purge.');
+      setActionError(err instanceof Error ? err.message : 'Erreur lors de la purge Firestore/Storage.');
     } finally {
       setBusyAction(false);
     }
@@ -333,7 +352,7 @@ export function AuthorityPortal({
               Espace de Traitement Autorités
             </h1>
             <p className="text-sm text-slate-600">
-              Instruction des preuves géolocalisées · Calcul automatique 70% Citoyen / 25% État / 5% Signali
+              Instruction Cloud Firestore &amp; Firebase Storage · Répartition 70% Citoyen / 25% État / 5% Signali
             </p>
           </div>
         </div>
@@ -341,7 +360,7 @@ export function AuthorityPortal({
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2 text-xs font-bold text-[#059669]">
             <ShieldCheck size={16} aria-hidden="true" />
-            <span>Admin connecté</span>
+            <span>{adminEmail || 'Admin connecté'}</span>
           </div>
 
           <button
@@ -349,7 +368,16 @@ export function AuthorityPortal({
             onClick={() => setConfirmResetOpen((v) => !v)}
             className="min-h-[40px] px-3.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-xs font-bold text-[#DC2626]"
           >
-            Purger données de test
+            Purger Firestore &amp; Storage
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void signOutFirebaseWeb()}
+            className="min-h-[40px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-[#0F172A] flex items-center gap-1.5"
+          >
+            <LogOut size={14} aria-hidden="true" />
+            <span>Déconnexion</span>
           </button>
         </div>
       </div>
@@ -357,7 +385,7 @@ export function AuthorityPortal({
       {confirmResetOpen && (
         <div className="rounded-2xl bg-red-50 border border-red-200 p-4 flex flex-wrap items-center justify-between gap-3">
           <p className="text-xs font-semibold text-[#DC2626]">
-            Confirmer la purge complète de tous les signalements, utilisateurs test, retraits, logs et médias (les comptes administrateurs sont conservés) ?
+            Confirmer la purge complète Cloud Firestore (users, reports, comments, withdrawals, verrous CIN/téléphone) et Firebase Storage (cin_documents/, reports/) ? Les comptes administrateurs sont conservés.
           </p>
           <div className="flex items-center gap-2">
             <button
@@ -531,12 +559,21 @@ export function AuthorityPortal({
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
                 <div className="rounded-2xl overflow-hidden bg-[#0F172A] min-h-[220px] max-h-[280px]">
-                  <img
-                    src={selectedReport.evidenceImage}
-                    alt={`Preuve ${selectedReport.id}`}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
+                  {selectedReport.evidenceMediaType === 'video' ? (
+                    <video
+                      src={selectedReport.evidenceImage}
+                      controls
+                      playsInline
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <img
+                      src={selectedReport.evidenceImage}
+                      alt={`Preuve ${selectedReport.id}`}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  )}
                 </div>
 
                 <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/70 p-4 flex flex-col justify-between gap-3 text-sm">
@@ -570,7 +607,10 @@ export function AuthorityPortal({
 
                     <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between text-xs">
                       <span className="text-slate-500">
-                        Citoyen : CIN •••• {selectedCitizenSummary?.cinLast4 ?? '----'}
+                        {selectedCitizenSummary?.fullName
+                          ? `${selectedCitizenSummary.fullName} · `
+                          : ''}
+                        CIN •••• {selectedCitizenSummary?.cinLast4 ?? '----'}
                       </span>
                       <span className="font-mono font-bold text-[#059669] tabular-nums">
                         Trust {selectedCitizenSummary?.trustScore ?? 0}/100
@@ -579,6 +619,49 @@ export function AuthorityPortal({
                   </div>
                 </div>
               </div>
+
+              {(selectedCitizenSummary?.cinRectoUrl || selectedCitizenSummary?.cinVersoUrl) && (
+                <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/80 p-3.5 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
+                    <CreditCard size={14} className="text-[#059669]" aria-hidden="true" />
+                    <span>Vérification CIN citoyen (Firebase Storage)</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    {selectedCitizenSummary.cinRectoUrl && (
+                      <a
+                        href={selectedCitizenSummary.cinRectoUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="rounded-xl overflow-hidden border border-slate-200 bg-white block"
+                      >
+                        <img
+                          src={selectedCitizenSummary.cinRectoUrl}
+                          alt="CIN Recto"
+                          referrerPolicy="no-referrer"
+                          className="w-full h-24 object-cover"
+                        />
+                        <p className="px-2 py-1 text-[11px] font-semibold text-slate-600">CIN Recto</p>
+                      </a>
+                    )}
+                    {selectedCitizenSummary.cinVersoUrl && (
+                      <a
+                        href={selectedCitizenSummary.cinVersoUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="rounded-xl overflow-hidden border border-slate-200 bg-white block"
+                      >
+                        <img
+                          src={selectedCitizenSummary.cinVersoUrl}
+                          alt="CIN Verso"
+                          referrerPolicy="no-referrer"
+                          className="w-full h-24 object-cover"
+                        />
+                        <p className="px-2 py-1 text-[11px] font-semibold text-slate-600">CIN Verso</p>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {selectedReport.status === 'en_attente' ? (
                 <div className="space-y-4 pt-2 border-t border-slate-200/80">
@@ -740,6 +823,49 @@ export function AuthorityPortal({
                   </p>
                 </div>
               )}
+
+              <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/80 p-4 space-y-3">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
+                  <MessageSquare size={14} className="text-[#059669]" aria-hidden="true" />
+                  <span>Journal des commentaires ({comments.length})</span>
+                </div>
+
+                {comments.length > 0 ? (
+                  <ul className="space-y-1.5 max-h-36 overflow-y-auto text-xs">
+                    {comments.map((c) => (
+                      <li key={c.id} className="rounded-xl bg-white border border-slate-200/70 px-3 py-2">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500">
+                          <span className="font-bold text-[#0F172A]">
+                            {c.authorLabel} ({c.authorRole === 'authority' ? 'Autorité' : 'Citoyen'})
+                          </span>
+                          <span>{c.createdAtLabel}</span>
+                        </div>
+                        <p className="text-slate-700 mt-0.5">{c.body}</p>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-slate-500">Aucun commentaire enregistré.</p>
+                )}
+
+                <form onSubmit={handleAddAuthorityComment} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={commentInput}
+                    onChange={(e) => setCommentInput(e.target.value)}
+                    placeholder="Ajouter une note d’instruction..."
+                    className="flex-1 h-9 px-3 rounded-lg bg-white border border-slate-300 text-xs text-[#0F172A] focus:outline-none focus:border-[#059669]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busyAction || !commentInput.trim()}
+                    className="min-h-[36px] px-3.5 rounded-lg bg-[#0F172A] hover:bg-[#1E293B] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Send size={13} aria-hidden="true" />
+                    <span>Publier</span>
+                  </button>
+                </form>
+              </div>
             </>
           )}
         </section>

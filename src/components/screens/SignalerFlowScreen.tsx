@@ -12,10 +12,17 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Trash2,
+  Video,
 } from 'lucide-react';
-import type { CitizenReport, InfractionCategory, ReportStep } from '../../types/signali';
-import { ApiError, signaliApi } from '../../utils/apiClient';
+import { firestoreRepository } from '../../services/firestoreRepository';
+import type {
+  CitizenReport,
+  EvidenceMediaType,
+  InfractionCategory,
+  ReportStep,
+} from '../../types/signali';
 import {
   CATEGORY_CATALOG,
   calculateFineDistribution,
@@ -28,6 +35,7 @@ import {
 interface SignalerFlowScreenProps {
   step: ReportStep;
   citizenToken: string | null;
+  citizenAuthorLabel?: string;
   onChangeStep: (step: ReportStep) => void;
   selectedCategory: InfractionCategory;
   onSelectCategory: (category: InfractionCategory) => void;
@@ -39,6 +47,7 @@ interface SignalerFlowScreenProps {
 export function SignalerFlowScreen({
   step,
   citizenToken,
+  citizenAuthorLabel,
   onChangeStep,
   selectedCategory,
   onSelectCategory,
@@ -49,11 +58,15 @@ export function SignalerFlowScreen({
   const [selectedSubCategory, setSelectedSubCategory] = useState<string>(
     CATEGORY_CATALOG[selectedCategory].subCategories[0]
   );
+  const [captureMode, setCaptureMode] = useState<EvidenceMediaType>('image');
+  const [capturedMediaType, setCapturedMediaType] = useState<EvidenceMediaType>('image');
   const [capturedBlob, setCapturedBlob] = useState<Blob | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [gpsCoords, setGpsCoords] = useState<string>(CATEGORY_CATALOG[selectedCategory].sampleGps);
   const [captureTimestamp, setCaptureTimestamp] = useState<string>('');
   const [flashActive, setFlashActive] = useState(false);
+  const [recordingVideo, setRecordingVideo] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [ocrScanning, setOcrScanning] = useState(false);
   const [licensePlate, setLicensePlate] = useState('');
   const [note, setNote] = useState('');
@@ -63,29 +76,70 @@ export function SignalerFlowScreen({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<BlobPart[]>([]);
+  const previewUrlRef = useRef<string | null>(null);
 
   const meta = CATEGORY_CATALOG[selectedCategory];
   const needsPlate = requiresLicensePlate(selectedCategory);
   const fineSplit = calculateFineDistribution(meta.estimatedFineTnd);
 
   useEffect(() => {
-    return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-      }
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-      }
-    };
+    previewUrlRef.current = previewUrl;
   }, [previewUrl]);
 
   useEffect(() => {
+    return () => {
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        try {
+          recorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!recordingVideo) {
+      setRecordingSeconds(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setRecordingSeconds((prev) => {
+        if (prev + 1 >= 15) {
+          if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+            recorderRef.current.stop();
+          }
+          return 15;
+        }
+        return prev + 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [recordingVideo]);
+
+  useEffect(() => {
     if (step !== 'camera') {
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        try {
+          recorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
         setLiveCameraActive(false);
       }
+      setRecordingVideo(false);
       return;
     }
 
@@ -109,7 +163,7 @@ export function SignalerFlowScreen({
           );
         },
         () => {
-          // Conserve les coordonnées par défaut validées si permission refusée sur poste fixe
+          // Conserve les coordonnées par défaut validées si permission refusée
         },
         { enableHighAccuracy: true, timeout: 4000 }
       );
@@ -159,6 +213,8 @@ export function SignalerFlowScreen({
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     setCapturedBlob(null);
     setPreviewUrl(null);
+    setCaptureMode('image');
+    setCapturedMediaType('image');
     setGpsCoords(CATEGORY_CATALOG[cat].sampleGps);
     setError(null);
     setLicensePlate('');
@@ -178,6 +234,31 @@ export function SignalerFlowScreen({
     }, 350);
   };
 
+  const renderCanvasOverlay = (ctx: CanvasRenderingContext2D, width: number, height: number) => {
+    const grad = ctx.createLinearGradient(0, 0, width, height);
+    grad.addColorStop(0, '#0F172A');
+    grad.addColorStop(1, '#1E293B');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.strokeStyle = '#10B981';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(48, 48, width - 96, height - 96);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 28px sans-serif';
+    ctx.fillText('SIGNALI · PREUVE DIRECTE', 84, 120);
+    ctx.fillStyle = '#34D399';
+    ctx.font = '20px monospace';
+    ctx.fillText(selectedSubCategory, 84, 175);
+    ctx.fillStyle = '#CBD5E1';
+    ctx.fillText(`GPS: ${gpsCoords}`, 84, 230);
+    ctx.fillText(`HORODATAGE: ${captureTimestamp}`, 84, 270);
+    if (needsPlate && licensePlate) {
+      ctx.fillText(`MATRICULE: ${licensePlate}`, 84, 310);
+    }
+  };
+
   const handleCapturePhoto = () => {
     setFlashActive(true);
     setError(null);
@@ -190,28 +271,7 @@ export function SignalerFlowScreen({
       if (liveCameraActive && videoRef.current && videoRef.current.videoWidth > 0) {
         ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
       } else {
-        const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
-        grad.addColorStop(0, '#0F172A');
-        grad.addColorStop(1, '#1E293B');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        ctx.strokeStyle = '#10B981';
-        ctx.lineWidth = 4;
-        ctx.strokeRect(48, 48, canvas.width - 96, canvas.height - 96);
-
-        ctx.fillStyle = '#FFFFFF';
-        ctx.font = 'bold 28px sans-serif';
-        ctx.fillText(`SIGNALI · PREUVE DIRECTE`, 84, 120);
-        ctx.fillStyle = '#34D399';
-        ctx.font = '20px monospace';
-        ctx.fillText(`${selectedSubCategory}`, 84, 175);
-        ctx.fillStyle = '#CBD5E1';
-        ctx.fillText(`GPS: ${gpsCoords}`, 84, 230);
-        ctx.fillText(`HORODATAGE: ${captureTimestamp}`, 84, 270);
-        if (needsPlate && licensePlate) {
-          ctx.fillText(`MATRICULE: ${licensePlate}`, 84, 310);
-        }
+        renderCanvasOverlay(ctx, canvas.width, canvas.height);
       }
 
       canvas.toBlob(
@@ -228,6 +288,7 @@ export function SignalerFlowScreen({
           if (previewUrl) URL.revokeObjectURL(previewUrl);
           const url = URL.createObjectURL(blob);
           setCapturedBlob(blob);
+          setCapturedMediaType('image');
           setPreviewUrl(url);
         },
         'image/jpeg',
@@ -238,9 +299,102 @@ export function SignalerFlowScreen({
     }
   };
 
+  const handleStartVideoRecording = () => {
+    setError(null);
+    if (typeof MediaRecorder === 'undefined') {
+      setError('Enregistrement vidéo non supporté sur ce navigateur. Utilisez le mode Photo.');
+      return;
+    }
+
+    let sourceStream: MediaStream | null = streamRef.current;
+    let syntheticCanvasInterval: number | null = null;
+
+    if (!sourceStream) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 400;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        renderCanvasOverlay(ctx, canvas.width, canvas.height);
+        syntheticCanvasInterval = window.setInterval(() => {
+          renderCanvasOverlay(ctx, canvas.width, canvas.height);
+          ctx.fillStyle = '#34D399';
+          ctx.font = 'bold 16px monospace';
+          ctx.fillText(`REC DIRECT · ${new Date().toLocaleTimeString('fr-FR')}`, 84, 355);
+        }, 400);
+      }
+      if (typeof canvas.captureStream === 'function') {
+        sourceStream = canvas.captureStream(12);
+      }
+    }
+
+    if (!sourceStream) {
+      setError('Flux caméra vidéo indisponible. Passez en capture photo.');
+      return;
+    }
+
+    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+      ? 'video/webm;codecs=vp8'
+      : MediaRecorder.isTypeSupported('video/webm')
+      ? 'video/webm'
+      : '';
+
+    try {
+      recordedChunksRef.current = [];
+      const recorder = mimeType
+        ? new MediaRecorder(sourceStream, { mimeType, videoBitsPerSecond: 1_200_000 })
+        : new MediaRecorder(sourceStream);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recordedChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        if (syntheticCanvasInterval !== null) {
+          window.clearInterval(syntheticCanvasInterval);
+        }
+        setRecordingVideo(false);
+        const videoBlob = new Blob(recordedChunksRef.current, {
+          type: mimeType || 'video/webm',
+        });
+        if (videoBlob.size === 0) {
+          setError('Vidéo vide. Maintenez l’enregistrement au moins 1 seconde.');
+          return;
+        }
+        if (videoBlob.size > 24 * 1024 * 1024) {
+          setError('Vidéo trop volumineuse (max 24 Mo). Raccourcissez la prise.');
+          return;
+        }
+        if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+        const url = URL.createObjectURL(videoBlob);
+        setCapturedBlob(videoBlob);
+        setCapturedMediaType('video');
+        setPreviewUrl(url);
+      };
+
+      recorderRef.current = recorder;
+      recorder.start(250);
+      setRecordingVideo(true);
+    } catch {
+      if (syntheticCanvasInterval !== null) {
+        window.clearInterval(syntheticCanvasInterval);
+      }
+      setError('Impossible de démarrer l’enregistrement vidéo.');
+      setRecordingVideo(false);
+    }
+  };
+
+  const handleStopVideoRecording = () => {
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+  };
+
   const handleProceedToConfirm = () => {
     if (!capturedBlob || !previewUrl) {
-      setError('Prenez d’abord une photo en direct via la caméra intégrée.');
+      setError('Capturez d’abord une photo ou une vidéo en direct via la caméra intégrée.');
       return;
     }
     const gpsCheck = validateGpsCoords(gpsCoords);
@@ -261,20 +415,24 @@ export function SignalerFlowScreen({
 
   const handleFinalSubmit = async () => {
     if (!capturedBlob) {
-      setError('Preuve photo requise.');
+      setError('Preuve média requise.');
       return;
     }
     setSubmitting(true);
     setError(null);
     try {
-      const { report } = await signaliApi.submitReportMultipart(citizenToken, {
+      const report = await firestoreRepository.submitReport({
+        uid: citizenToken,
         category: selectedCategory,
         subCategory: selectedSubCategory,
         location: meta.sampleLocation,
         gpsCoords,
         timestamp: captureTimestamp || 'À l’instant',
         licensePlate: needsPlate ? licensePlate : undefined,
+        note: note.trim() || undefined,
         evidenceBlob: capturedBlob,
+        mediaType: capturedMediaType,
+        authorLabel: citizenAuthorLabel || 'Citoyen',
       });
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       setCapturedBlob(null);
@@ -283,7 +441,11 @@ export function SignalerFlowScreen({
       setNote('');
       onSubmitReport(report);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Erreur lors de l’envoi du signalement.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erreur lors du téléversement Firebase Storage / Firestore.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -327,7 +489,7 @@ export function SignalerFlowScreen({
               Nouveau Signalement Citoyen
             </h1>
             <p className="text-sm text-slate-600">
-              Capture directe certifiée par GPS &amp; horodatage · Zéro import galerie
+              Capture directe certifiée (Photo ou Vidéo) vers Firebase Storage · Zéro import galerie
             </p>
           </div>
         </div>
@@ -428,14 +590,62 @@ export function SignalerFlowScreen({
               </span>
             </div>
 
+            {!capturedBlob && (
+              <div
+                role="tablist"
+                aria-label="Mode de capture caméra directe"
+                className="inline-flex gap-1 p-1 rounded-xl bg-white/10"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={captureMode === 'image'}
+                  disabled={recordingVideo}
+                  onClick={() => setCaptureMode('image')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                    captureMode === 'image'
+                      ? 'bg-[#059669] text-white'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Camera size={14} aria-hidden="true" />
+                  <span>Photo directe</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={captureMode === 'video'}
+                  disabled={recordingVideo}
+                  onClick={() => setCaptureMode('video')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                    captureMode === 'video'
+                      ? 'bg-[#059669] text-white'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Video size={14} aria-hidden="true" />
+                  <span>Vidéo directe (max 15s)</span>
+                </button>
+              </div>
+            )}
+
             <div className="relative rounded-2xl overflow-hidden bg-[#1E293B] h-[340px] lg:h-[400px] border border-white/10">
               {previewUrl ? (
-                <img
-                  src={previewUrl}
-                  alt={`Preuve capturée en direct — ${selectedSubCategory}`}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
+                capturedMediaType === 'video' ? (
+                  <video
+                    src={previewUrl}
+                    controls
+                    playsInline
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <img
+                    src={previewUrl}
+                    alt={`Preuve capturée en direct — ${selectedSubCategory}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                )
               ) : (
                 <div
                   data-testid="camera-empty-viewfinder"
@@ -450,9 +660,15 @@ export function SignalerFlowScreen({
                     }`}
                   />
                   <div className="relative z-10 w-64 h-36 rounded-2xl border-2 border-dashed border-[#10B981]/80 bg-[#0F172A]/65 flex flex-col items-center justify-center gap-2 px-4">
-                    <Camera size={28} className="text-[#34D399]" aria-hidden="true" />
+                    {captureMode === 'video' ? (
+                      <Video size={28} className="text-[#34D399]" aria-hidden="true" />
+                    ) : (
+                      <Camera size={28} className="text-[#34D399]" aria-hidden="true" />
+                    )}
                     <p className="text-xs font-mono font-semibold text-[#34D399]">
-                      Capteur prêt · Aucune image par défaut
+                      {recordingVideo
+                        ? `REC · 00:${String(recordingSeconds).padStart(2, '0')} / 00:15`
+                        : 'Capteur prêt · Aucune image par défaut'}
                     </p>
                     <p className="text-[11px] text-slate-300">
                       {needsPlate
@@ -475,20 +691,40 @@ export function SignalerFlowScreen({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-slate-300">
                 {capturedBlob
-                  ? 'Photo JPEG verrouillée avec métadonnées GPS et horodatage certifiés.'
+                  ? `${capturedMediaType === 'video' ? 'Vidéo' : 'Photo JPEG'} verrouillée avec GPS et horodatage pour Firebase Storage.`
                   : 'La prise de vue en direct garantit l’authenticité devant les autorités.'}
               </p>
 
               {!capturedBlob ? (
-                <button
-                  type="button"
-                  onClick={handleCapturePhoto}
-                  aria-label="Capturer la photo d'infraction"
-                  className="min-h-[48px] px-6 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center gap-2 transition-colors whitespace-nowrap"
-                >
-                  <Camera size={18} aria-hidden="true" />
-                  <span>Prendre la photo en direct</span>
-                </button>
+                captureMode === 'image' ? (
+                  <button
+                    type="button"
+                    onClick={handleCapturePhoto}
+                    aria-label="Capturer la photo d'infraction"
+                    className="min-h-[48px] px-6 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center gap-2 transition-colors whitespace-nowrap"
+                  >
+                    <Camera size={18} aria-hidden="true" />
+                    <span>Prendre la photo en direct</span>
+                  </button>
+                ) : recordingVideo ? (
+                  <button
+                    type="button"
+                    onClick={handleStopVideoRecording}
+                    className="min-h-[48px] px-6 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold text-sm flex items-center gap-2 transition-colors whitespace-nowrap"
+                  >
+                    <Square size={16} aria-hidden="true" />
+                    <span>Arrêter ({recordingSeconds}s)</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStartVideoRecording}
+                    className="min-h-[48px] px-6 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-sm flex items-center gap-2 transition-colors whitespace-nowrap"
+                  >
+                    <Video size={18} aria-hidden="true" />
+                    <span>Démarrer la vidéo en direct</span>
+                  </button>
+                )
               ) : (
                 <button
                   type="button"
@@ -501,7 +737,7 @@ export function SignalerFlowScreen({
                   className="min-h-[44px] px-4 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white font-semibold text-xs flex items-center gap-2 whitespace-nowrap"
                 >
                   <RotateCcw size={15} aria-hidden="true" />
-                  <span>Reprendre la photo</span>
+                  <span>Reprendre la prise</span>
                 </button>
               )}
             </div>
@@ -522,8 +758,8 @@ export function SignalerFlowScreen({
 
             <div className="rounded-2xl bg-[#F8FAFC] border border-slate-200/70 p-4 space-y-2.5 text-xs">
               <div className="flex justify-between">
-                <span className="text-slate-500">Source média</span>
-                <span className="font-semibold text-[#0F172A]">Caméra directe (JPEG max 5 Mo)</span>
+                <span className="text-slate-500">Destination média</span>
+                <span className="font-semibold text-[#0F172A]">Firebase Storage (reports/)</span>
               </div>
               <div className="space-y-1">
                 <label htmlFor="gps-coords-input" className="text-slate-500 block">
@@ -610,15 +846,26 @@ export function SignalerFlowScreen({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-7 rounded-3xl bg-white card-elevated overflow-hidden">
             <div className="relative h-72 bg-[#0F172A]">
-              <img
-                src={previewUrl}
-                alt={selectedSubCategory}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
-              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0F172A]/90 to-transparent p-4 flex items-center justify-between text-xs text-white">
+              {capturedMediaType === 'video' ? (
+                <video
+                  src={previewUrl}
+                  controls
+                  playsInline
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <img
+                  src={previewUrl}
+                  alt={selectedSubCategory}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              )}
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0F172A]/90 to-transparent p-4 flex items-center justify-between text-xs text-white">
                 <span className="font-semibold">{selectedSubCategory}</span>
-                <span className="font-mono text-[#34D399]">Preuve certifiée · {captureTimestamp}</span>
+                <span className="font-mono text-[#34D399]">
+                  {capturedMediaType === 'video' ? 'Vidéo directe' : 'Photo directe'} · {captureTimestamp}
+                </span>
               </div>
             </div>
 
@@ -667,7 +914,7 @@ export function SignalerFlowScreen({
                 htmlFor="report-note-input"
                 className="block text-xs font-bold text-[#0F172A] mb-1.5"
               >
-                Précision complémentaire (optionnel)
+                Précision / commentaire initial (optionnel)
               </label>
               <input
                 id="report-note-input"
@@ -699,7 +946,7 @@ export function SignalerFlowScreen({
               className="w-full min-h-[48px] rounded-xl bg-[#059669] hover:bg-[#047857] disabled:opacity-60 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors"
             >
               <Send size={17} aria-hidden="true" />
-              <span>{submitting ? 'Téléversement sécurisé...' : 'Envoyer le signalement'}</span>
+              <span>{submitting ? 'Envoi Firebase Storage & Firestore...' : 'Envoyer le signalement'}</span>
             </button>
           </div>
         </div>

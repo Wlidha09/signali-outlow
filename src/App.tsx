@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { ShieldCheck } from 'lucide-react';
 import { AuthorityPortal } from './components/authority/AuthorityPortal';
 import { AccueilWalletScreen } from './components/screens/AccueilWalletScreen';
@@ -6,6 +7,7 @@ import { KycAuthScreen } from './components/screens/KycAuthScreen';
 import { PortefeuilleScreen } from './components/screens/PortefeuilleScreen';
 import { SignalerFlowScreen } from './components/screens/SignalerFlowScreen';
 import { UxWorkbench } from './components/specs/UxWorkbench';
+import { firestoreRepository } from './services/firestoreRepository';
 import type {
   AppSection,
   CitizenReport,
@@ -14,12 +16,18 @@ import type {
   ReportStep,
   WithdrawalRecord,
 } from './types/signali';
-import { signaliApi } from './utils/apiClient';
-import { signOutFirebaseWeb } from './utils/firebaseClient';
+import {
+  ADMIN_AUTHORITY_EMAIL,
+  getFirebaseWebAuth,
+  signOutFirebaseWeb,
+  testFirestoreConnection,
+} from './utils/firebaseClient';
 
 export default function App() {
   const [section, setSection] = useState<AppSection>('accueil');
   const [reportStep, setReportStep] = useState<ReportStep>('category');
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [citizenToken, setCitizenToken] = useState<string | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [user, setUser] = useState<CitizenUser | null>(null);
@@ -33,10 +41,22 @@ export default function App() {
     document.body.dataset.section = section;
   }, [section]);
 
-  const refreshBootstrap = useCallback(async (token: string | null) => {
+  useEffect(() => {
+    void testFirestoreConnection();
+  }, []);
+
+  const refreshCitizenSession = useCallback(async (uid: string | null) => {
+    if (!uid) {
+      setUser(null);
+      setBalanceTnd(0);
+      setReports([]);
+      setWithdrawals([]);
+      return;
+    }
     try {
-      const data = await signaliApi.bootstrap(token);
-      if (data.authenticated && data.user) {
+      const data = await firestoreRepository.loadCitizenSession(uid);
+      if (data.user) {
+        setCitizenToken(uid);
         setUser(data.user);
         setBalanceTnd(data.balanceTnd);
         setReports(data.reports);
@@ -46,19 +66,43 @@ export default function App() {
         setBalanceTnd(0);
         setReports([]);
         setWithdrawals([]);
-        if (token) {
-          setCitizenToken(null);
-          void signOutFirebaseWeb();
-        }
       }
     } catch {
-      // Garde l'état courant propre si hors-ligne
+      // Garde l'état courant propre si hors-ligne ou en cours d'inscription étape 3
     }
   }, []);
 
   useEffect(() => {
-    refreshBootstrap(citizenToken);
-  }, [citizenToken, refreshBootstrap]);
+    const auth = getFirebaseWebAuth();
+    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+      setFirebaseUser(fbUser);
+      setAuthReady(true);
+
+      if (!fbUser) {
+        setCitizenToken(null);
+        setAdminToken(null);
+        setUser(null);
+        setBalanceTnd(0);
+        setReports([]);
+        setWithdrawals([]);
+        return;
+      }
+
+      const isAdminEmail =
+        fbUser.email?.toLowerCase() === ADMIN_AUTHORITY_EMAIL.toLowerCase() &&
+        fbUser.emailVerified;
+
+      if (isAdminEmail) {
+        setAdminToken(fbUser.uid);
+      } else {
+        setAdminToken(null);
+      }
+
+      void refreshCitizenSession(fbUser.uid);
+    });
+
+    return () => unsubscribe();
+  }, [refreshCitizenSession]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -77,7 +121,7 @@ export default function App() {
     setReports((prev) => [newReport, ...prev]);
     setReportStep('category');
     setSection('accueil');
-    showToast(`Signalement ${newReport.id} enregistré · Statut : En attente`);
+    showToast(`Signalement ${newReport.id} enregistré dans Firestore · Statut : En attente`);
   };
 
   const handleWithdrawalSuccess = (newBalanceTnd: number, record: WithdrawalRecord) => {
@@ -99,11 +143,14 @@ export default function App() {
     setReports(payload.reports);
     setWithdrawals(payload.withdrawals);
     setSection('accueil');
-    showToast(`Session activée · CIN •••• ${payload.user.cin.slice(-4)} (${payload.user.payoutChannel})`);
+    showToast(
+      `Session Firestore activée · CIN •••• ${payload.user.cin.slice(-4)} (${payload.user.payoutChannel})`
+    );
   };
 
   const handleCitizenSignOut = () => {
     setCitizenToken(null);
+    setAdminToken(null);
     setUser(null);
     setBalanceTnd(0);
     setReports([]);
@@ -218,6 +265,12 @@ export default function App() {
       )}
 
       <main className="flex-1">
+        {!authReady && (
+          <div className="max-w-[1380px] w-full mx-auto px-4 lg:px-6 pt-4">
+            <p className="text-xs text-slate-500">Synchronisation de la session Firebase...</p>
+          </div>
+        )}
+
         {section === 'accueil' && (
           <AccueilWalletScreen
             user={user}
@@ -233,7 +286,8 @@ export default function App() {
         {section === 'signaler' && (
           <SignalerFlowScreen
             step={reportStep}
-            citizenToken={citizenToken}
+            citizenToken={user?.uid ?? citizenToken}
+            citizenAuthorLabel={user?.fullName || (user?.cin ? `CIN •••• ${user.cin.slice(-4)}` : 'Citoyen')}
             onChangeStep={setReportStep}
             selectedCategory={selectedCategory}
             onSelectCategory={setSelectedCategory}
@@ -246,7 +300,7 @@ export default function App() {
         {section === 'portefeuille' && (
           <PortefeuilleScreen
             user={user}
-            citizenToken={citizenToken}
+            citizenToken={user?.uid ?? citizenToken}
             balanceTnd={balanceTnd}
             withdrawals={withdrawals}
             onWithdrawalSuccess={handleWithdrawalSuccess}
@@ -266,8 +320,9 @@ export default function App() {
         {section === 'autorites' && (
           <AuthorityPortal
             adminToken={adminToken}
-            onAdminAuthenticated={setAdminToken}
-            onDataMutated={() => refreshBootstrap(citizenToken)}
+            adminEmail={firebaseUser?.email ?? null}
+            onAdminAuthenticated={(uid) => setAdminToken(uid)}
+            onDataMutated={() => refreshCitizenSession(user?.uid ?? citizenToken)}
             onBackToCitizen={() => navigateToSection('accueil')}
           />
         )}

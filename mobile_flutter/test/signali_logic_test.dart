@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:signali_mobile/models/signali_models.dart';
 import 'package:signali_mobile/services/signali_api_service.dart';
+import 'package:signali_mobile/utils/signali_crypto.dart';
 
 void main() {
   test('Répartition exacte 70% Citoyen / 25% État / 5% Signali', () {
@@ -28,15 +29,47 @@ void main() {
       'phone': '22458910',
       'payoutChannel': 'D17',
       'payoutDestination': '22458910',
+      'cinRectoPath': 'cin_documents/fb-uid-123/recto.jpg',
+      'cinVersoPath': 'cin_documents/fb-uid-123/verso.jpg',
       'verified': true,
     });
     expect(user.firebaseUid, 'fb-uid-123');
+    expect(user.cinRectoPath, 'cin_documents/fb-uid-123/recto.jpg');
     expect(SignaliValidators.isValidCitizenIdentifier('09481234'), isTrue);
     expect(SignaliValidators.isValidCitizenIdentifier('+216 22458910'), isTrue);
     expect(SignaliValidators.isValidCitizenIdentifier('22458910'), isTrue);
     expect(SignaliValidators.isValidCitizenIdentifier('1234'), isFalse);
     expect(SignaliValidators.isValidPassword('Signali2026!'), isTrue);
     expect(SignaliValidators.isValidPassword('1234567'), isFalse);
+  });
+
+  test('Hachage PBKDF2-SHA256 et SHA-256 compatibles avec Firestore', () {
+    final hash = SignaliCrypto.sha256Hex('+21622458910');
+    expect(hash.length, 64);
+
+    final verifier = SignaliCrypto.hashPasswordPbkdf2('Signali2026!', iterations: 1000);
+    expect(verifier.contains(':'), isTrue);
+
+    final verifierDefault = SignaliCrypto.hashPasswordPbkdf2('Signali2026!');
+    expect(SignaliCrypto.verifyPasswordPbkdf2('Signali2026!', verifierDefault), isTrue);
+    expect(SignaliCrypto.verifyPasswordPbkdf2('MauvaisMotDePasse', verifierDefault), isFalse);
+  });
+
+  test('Parsing preuve vidéo et photo dans CitizenReport.fromJson', () {
+    final videoReport = CitizenReport.fromJson({
+      'id': 'SIG-1',
+      'category': 'circulation',
+      'subCategory': 'Double file',
+      'location': 'Tunis',
+      'gpsCoords': '36.8, 10.18',
+      'timestamp': '2026-12-14 10:00',
+      'status': 'en_attente',
+      'evidenceMediaType': 'video',
+      'evidenceStoragePath': 'reports/SIG-1/evidence.mp4',
+      'evidenceImage': 'https://storage.example/evidence.mp4',
+    });
+    expect(videoReport.evidenceMediaType, EvidenceMediaType.video);
+    expect(videoReport.evidenceStoragePath, 'reports/SIG-1/evidence.mp4');
   });
 
   test('Matricule requis uniquement pour Circulation & Stationnement', () {
